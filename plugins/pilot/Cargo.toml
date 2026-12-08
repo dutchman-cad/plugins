@@ -8,7 +8,7 @@ crate-type = ["cdylib"]
 [dependencies]
 wit-bindgen.workspace = true
 serde_json.workspace = true
-sc-pilot = { package = "dutchman-pilot", git = "https://github.com/dutchman-cad/pilot", rev = "dbc61ed46947a467efadbd462e6c4ac99357c8d3", default-features = false, features = ["core"] }
+sc-pilot = { package = "dutchman-pilot", git = "https://github.com/dutchman-cad/pilot", rev = "c5dce0e69139eb17c4a149388cf7cc1d8c969f99", default-features = false, features = ["core"] }
 
 [lints]
 workspace = true

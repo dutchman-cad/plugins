@@ -929,8 +929,8 @@ dependencies = [
 
 [[package]]
 name = "dutchman-pilot"
-version = "0.1.0-beta.9"
-source = "git+https://github.com/dutchman-cad/pilot?rev=dbc61ed46947a467efadbd462e6c4ac99357c8d3#dbc61ed46947a467efadbd462e6c4ac99357c8d3"
+version = "0.1.0-beta.10"
+source = "git+https://github.com/dutchman-cad/pilot?rev=c5dce0e69139eb17c4a149388cf7cc1d8c969f99#c5dce0e69139eb17c4a149388cf7cc1d8c969f99"
 dependencies = [
  "serde",
  "serde_json",
