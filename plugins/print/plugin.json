@@ -94,6 +94,13 @@
       "effect": "read"
     },
     {
+      "name": "check",
+      "label": "Check printer",
+      "kind": "action",
+      "effect": "read",
+      "params": "printer: id"
+    },
+    {
       "name": "review",
       "label": "Review machine action",
       "kind": "action",
