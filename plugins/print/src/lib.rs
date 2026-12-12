@@ -267,7 +267,7 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
     if load("printers").is_null() {
         printers()?;
     }
-    let printer = if entry == "slice" {
+    let printer = if entry == "slice" || entry == "check" {
         selected(params)?
     } else {
         params
@@ -322,6 +322,16 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
             )?;
             save("job", &result)?;
             Ok(result)
+        }
+        "check" => {
+            // A failed check must not leave an older report on the panel.
+            save("check", &Value::Null)?;
+            let report = api(&format!("/api/v1/printers/{p}/check"), false, false)?;
+            if !report["reads"].is_array() {
+                return Err(invalid("Invalid printer check report"));
+            }
+            save("check", &json!({"printer": printer, "report": report}))?;
+            Ok(report)
         }
         "pause" | "resume" | "clear" | "stop" => {
             machine(&format!("/api/v1/printers/{p}/{entry}"), entry, params)
@@ -575,6 +585,81 @@ fn history_line(record: &Value) -> String {
         time,
         duration
     )
+}
+/// Most reads of a printer check shown on the panel.
+const CHECK_READS: usize = 20;
+/// The nozzle and bed temperatures in a printer status, as Print reports them.
+fn temperature_text(status: &Value) -> String {
+    let parts: Vec<String> = [("nozzle", "nozzle_temperature"), ("bed", "bed_temperature")]
+        .into_iter()
+        .filter_map(|(label, key)| {
+            status[key]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| format!("{label} {n:.1} °C"))
+        })
+        .collect();
+    if parts.is_empty() {
+        "no temperatures".into()
+    } else {
+        parts.join(", ")
+    }
+}
+/// A printer check report as panel lines: one per read, then the stable state and estimate.
+fn check_lines(report: &Value) -> Vec<String> {
+    let budget = report["budget_ms"].as_u64();
+    let reads = report["reads"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut lines: Vec<String> = reads
+        .iter()
+        .take(CHECK_READS)
+        .map(|read| {
+            let status = &read["status"];
+            let step = read["step"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| read["step"].as_str().map(short))
+                .unwrap_or_else(|| "?".into());
+            let state = status["state"]
+                .as_str()
+                .or_else(|| status.as_str())
+                .map(short)
+                .unwrap_or_else(|| "no status".into());
+            let ms = |n: Option<u64>| n.map(|n| format!("{n} ms")).unwrap_or_else(|| "?".into());
+            let mut line = format!(
+                "Read {step}: {state} — {} — {} of {}",
+                temperature_text(status),
+                ms(read["elapsed_ms"].as_u64()),
+                ms(budget)
+            );
+            if read["within_budget"] == false {
+                line.push_str(" — over budget");
+            }
+            line
+        })
+        .collect();
+    if reads.len() > CHECK_READS {
+        lines.push(format!(
+            "{} more reads not shown",
+            reads.len() - CHECK_READS
+        ));
+    }
+    lines.push(
+        match report["stable_state"].as_bool() {
+            Some(true) => "Stable state: yes",
+            Some(false) => "Stable state: no",
+            None => "Stable state: unknown",
+        }
+        .into(),
+    );
+    lines.push(if report["estimate_present"] == true {
+        format!("Estimate present: {}", estimate_text(&report["estimate"]))
+    } else {
+        "Estimate present: no".into()
+    });
+    lines
 }
 fn farm_summary(c: &FarmCounts, queued: Option<usize>) -> String {
     let mut line = format!(
@@ -918,8 +1003,8 @@ impl panel::Guest for Print {
                             .to_string(),
                         )
                     }
-                } else if action.id == "slice" {
-                    execute("slice", &json!({})).map(|_| ())
+                } else if action.id == "slice" || action.id == "check" {
+                    execute(&action.id, &json!({})).map(|_| ())
                 } else {
                     printers().map(|_| ())
                 }
@@ -1014,6 +1099,11 @@ impl panel::Guest for Print {
         }));
         if let Some(error) = load("error").as_str() {
             items.push(text(error.chars().take(1024).collect()));
+        }
+        items.push(button("check", "Check printer", current.is_some()));
+        let check = load("check");
+        if current.is_some() && check["printer"] == selected {
+            items.extend(check_lines(&check["report"]).into_iter().map(text));
         }
         if !fleet.is_empty() {
             items.push(panel::Item::Choice(panel::Choice {
@@ -1221,6 +1311,29 @@ mod tests {
         assert_eq!(
             farm_line(&idle, Some("queue #1 Part")),
             "B — idle — needs bed check — proposed: queue #1 Part"
+        );
+    }
+
+    #[test]
+    fn check_lines_show_reads_budget_state_and_estimate() {
+        let report = json!({
+            "budget_ms": 2000,
+            "reads": [
+                {"step": 1, "elapsed_ms": 12, "within_budget": true,
+                 "status": {"state": "idle", "nozzle_temperature": 21.5, "bed_temperature": 60.0}},
+                {"step": 2, "elapsed_ms": 2500, "within_budget": false, "status": null},
+            ],
+            "stable_state": false,
+            "estimate_present": false,
+        });
+        assert_eq!(
+            check_lines(&report),
+            [
+                "Read 1: idle — nozzle 21.5 °C, bed 60.0 °C — 12 ms of 2000 ms",
+                "Read 2: no status — no temperatures — 2500 ms of 2000 ms — over budget",
+                "Stable state: no",
+                "Estimate present: no",
+            ]
         );
     }
 
