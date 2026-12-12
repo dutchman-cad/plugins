@@ -215,6 +215,11 @@ The panel offers printer choice, optional profile overrides, slicing estimates,
 Print, Pause, Resume, Stop, Cancel and Bed is clear. Machine buttons appear only for
 actions listed in the selected printer’s `controls`; an empty list shows a monitoring-only
 message, and older companions without `controls` keep the previous behavior.
+Check printer (the `check` entry, parameter `printer`) asks the companion to read the
+printer's status repeatedly within a time budget (`GET /api/v1/printers/{id}/check`) and
+lists each read's state, temperatures and elapsed time against the budget, then the stable
+state and whether an estimate is present. It only reads: there is no confirmation, upload
+or machine action. It needs a companion that has this route.
 Printer rows show state, and progress and time remaining when the companion reports them.
 The slicing estimate reads as time, filament and layers, queue rows name printers rather
 than showing ids, and times in Recent prints are shown to the second in UTC. The toolbar widget uses the

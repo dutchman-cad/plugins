@@ -85,6 +85,17 @@ class PrintSmoke(unittest.TestCase):
                     return self.reply(200, [r for r in case.history if r["printer"] == query["printer"][0]][:int(query["limit"][0])])
                 if self.path == "/api/v1/jobs/job%2Fone":
                     return self.reply(200, self.job(case.job_state))
+                if self.path == "/api/v1/printers/bench/check":
+                    status = {"state": case.state, "temperatures": {
+                        "bed": {"actual": 22.0, "target": 60.0}, "nozzle": {"actual": 21.5, "target": 0.0}}}
+                    return self.reply(200, {
+                        "printer": "bench", "budget_ms": 3000,
+                        "reads": [{"step": 1, "elapsed_ms": 12, "within_budget": True, "status": status},
+                                  {"step": 2, "elapsed_ms": 3100, "within_budget": False, "status": status}],
+                        "stable_state": case.state, "estimate_present": True,
+                        "estimate": {"seconds": 120, "filament_g": 4.5}})
+                if self.path.endswith("/check"):
+                    return self.reply(404, {"error": "Printer not found."})
                 if self.path == "/api/v1/printers":
                     return self.reply(200, [{"id": "bench", "name": "Workbench", "model": "Fake",
                                              "state": case.state, "progress": case.progress,
@@ -528,7 +539,7 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(self.state, "idle")
 
     def panel_buttons(self, output):
-        return {k: "false" if v else "true" for k, v in re.findall(r'\[\d+\] .*? \(id=([^\n)]+)\) — button( \(disabled\))?', output) if not k.startswith(("queue-", "select:", "farm-"))}
+        return {k: "false" if v else "true" for k, v in re.findall(r'\[\d+\] .*? \(id=([^\n)]+)\) — button( \(disabled\))?', output) if k != "check" and not k.startswith(("queue-", "select:", "farm-"))}
 
     def reviewed_actions(self):
         return [json.loads(r[4])["action"] for r in self.requests if r[2] == "/api/v1/confirmations"]
@@ -631,6 +642,29 @@ class PrintSmoke(unittest.TestCase):
         self.assertNotIn("Status {", run.stdout)
         self.run_host("panel", "print", input="Print\nquit\n", confirm=True)
         self.assertEqual(sum(r[2].endswith("/start") for r in self.requests), 1)
+
+    def test_check_entry_and_panel_only_read(self):
+        run = self.run_host("run", "print", "check", '{"printer":"bench"}')
+        self.assertIn('"budget_ms":3000', run.stdout)
+        run = self.run_host("panel", "print", input="Check printer\nquit\n")
+        temperatures = "bed 22.0 (target 60.0) °C, nozzle 21.5 (target 0.0) °C"
+        for line in (f"Read 1: idle — {temperatures} — 12 ms of 3000 ms",
+                     f"Read 2: idle — {temperatures} — 3100 ms of 3000 ms — over budget",
+                     "Stable state: idle", "Estimate present: 2 min, 4.5 g of filament"):
+            self.assertIn(line, run.stdout)
+        checks = [r for r in self.requests if r[2].endswith("/check")]
+        self.assertEqual([r[1:3] for r in checks], [("GET", "/api/v1/printers/bench/check")] * 2)
+        self.assertTrue(all("plugin-confirmation" not in r[3] for r in checks))
+        # The entry itself sends nothing but reads. The panel may also request
+        # confirmation challenges for its machine buttons, which act on no printer.
+        self.assertEqual(self.machine_requests(self.requests), [])
+
+    def test_check_sends_no_post_and_encodes_the_printer(self):
+        run = self.run_host("run", "print", "check", '{"printer":"shelf/a 1"}', ok=False)
+        self.assertIn("Printer not found.", run.stderr)
+        self.assertEqual(self.requests[-1][2], "/api/v1/printers/shelf%2Fa%201/check")
+        self.run_host("run", "print", "check", '{"printer":"bench"}')
+        self.assertTrue(all(r[1] == "GET" for r in self.requests), self.requests)
 
     def test_companion_error_is_plain_text(self):
         self.error = "Printer is unavailable."
