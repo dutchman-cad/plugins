@@ -86,13 +86,13 @@ class PrintSmoke(unittest.TestCase):
                 if self.path == "/api/v1/jobs/job%2Fone":
                     return self.reply(200, self.job(case.job_state))
                 if self.path == "/api/v1/printers/bench/check":
-                    status = {"state": case.state, "temperatures": {
-                        "bed": {"actual": 22.0, "target": 60.0}, "nozzle": {"actual": 21.5, "target": 0.0}}}
+                    status = {"id": "bench", "name": "Workbench", "model": "Synthetic", "state": case.state,
+                              "controls": [], "nozzle_temperature": 21.5, "bed_temperature": 22.0}
                     return self.reply(200, {
                         "printer": "bench", "budget_ms": 3000,
                         "reads": [{"step": 1, "elapsed_ms": 12, "within_budget": True, "status": status},
                                   {"step": 2, "elapsed_ms": 3100, "within_budget": False, "status": status}],
-                        "stable_state": case.state, "estimate_present": True,
+                        "stable_state": True, "estimate_present": True,
                         "estimate": {"seconds": 120, "filament_g": 4.5}})
                 if self.path.endswith("/check"):
                     return self.reply(404, {"error": "Printer not found."})
@@ -647,10 +647,10 @@ class PrintSmoke(unittest.TestCase):
         run = self.run_host("run", "print", "check", '{"printer":"bench"}')
         self.assertIn('"budget_ms":3000', run.stdout)
         run = self.run_host("panel", "print", input="Check printer\nquit\n")
-        temperatures = "bed 22.0 (target 60.0) °C, nozzle 21.5 (target 0.0) °C"
+        temperatures = "nozzle 21.5 °C, bed 22.0 °C"
         for line in (f"Read 1: idle — {temperatures} — 12 ms of 3000 ms",
                      f"Read 2: idle — {temperatures} — 3100 ms of 3000 ms — over budget",
-                     "Stable state: idle", "Estimate present: 2 min, 4.5 g of filament"):
+                     "Stable state: yes", "Estimate present: 2 min, 4.5 g of filament"):
             self.assertIn(line, run.stdout)
         checks = [r for r in self.requests if r[2].endswith("/check")]
         self.assertEqual([r[1:3] for r in checks], [("GET", "/api/v1/printers/bench/check")] * 2)

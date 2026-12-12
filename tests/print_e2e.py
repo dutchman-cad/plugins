@@ -212,6 +212,19 @@ class PrintEndToEnd(unittest.TestCase):
                       f'{execution["duration_seconds"]} s'):
             self.assertIn(value, panel.stdout)
 
+    def test_check_reads_status_without_changing_the_printer(self):
+        report = self.value(self.entry("check", {"printer": "bench"}))
+        self.assertEqual(report["printer"], "bench")
+        self.assertEqual([r["step"] for r in report["reads"]], [1, 2])
+        self.assertTrue(all(r["status"]["state"] == "idle" for r in report["reads"]))
+        self.assertTrue(report["stable_state"])
+        fleet = self.value(self.entry("status"))
+        self.assertEqual(fleet[0]["state"], "idle")
+        self.assertTrue(fleet[0]["needs_clearing"])
+        panel = self.host("panel", "print", input='{"id":"status","inputs":{"printer":0}}\n{"id":"check"}\nquit\n')
+        self.assertIn("Read 1: idle", panel.stdout)
+        self.assertIn("Stable state: yes", panel.stdout)
+
     def test_prepare_clear_print_and_printer_stop(self):
         fleet = self.value(self.entry("status"))
         self.assertEqual(len(fleet), 1)

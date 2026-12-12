@@ -588,30 +588,17 @@ fn history_line(record: &Value) -> String {
 }
 /// Most reads of a printer check shown on the panel.
 const CHECK_READS: usize = 20;
-/// The temperatures in a printer status: a `temperatures` object, or fields named for them.
+/// The nozzle and bed temperatures in a printer status, as Print reports them.
 fn temperature_text(status: &Value) -> String {
-    let grouped = status["temperatures"].as_object();
-    let fields = grouped.or_else(|| status.as_object());
-    let mut parts = vec![];
-    for (key, value) in fields.into_iter().flatten() {
-        let named = key.contains("temp") || ["nozzle", "bed", "chamber"].contains(&key.as_str());
-        if grouped.is_none() && !named {
-            continue;
-        }
-        let number = |v: &Value| v.as_f64().filter(|n| n.is_finite());
-        let actual = number(value)
-            .or_else(|| number(&value["actual"]))
-            .or_else(|| number(&value["current"]));
-        let Some(actual) = actual else { continue };
-        let mut part = format!("{} {actual:.1}", short(&key.replace('_', " ")));
-        if let Some(target) = number(&value["target"]) {
-            part.push_str(&format!(" (target {target:.1})"));
-        }
-        parts.push(format!("{part} °C"));
-        if parts.len() == 8 {
-            break;
-        }
-    }
+    let parts: Vec<String> = [("nozzle", "nozzle_temperature"), ("bed", "bed_temperature")]
+        .into_iter()
+        .filter_map(|(label, key)| {
+            status[key]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| format!("{label} {n:.1} °C"))
+        })
+        .collect();
     if parts.is_empty() {
         "no temperatures".into()
     } else {
@@ -659,11 +646,14 @@ fn check_lines(report: &Value) -> Vec<String> {
             reads.len() - CHECK_READS
         ));
     }
-    let stable = &report["stable_state"];
-    lines.push(format!(
-        "Stable state: {}",
-        stable.as_str().map(short).unwrap_or_else(|| "none".into())
-    ));
+    lines.push(
+        match report["stable_state"].as_bool() {
+            Some(true) => "Stable state: yes",
+            Some(false) => "Stable state: no",
+            None => "Stable state: unknown",
+        }
+        .into(),
+    );
     lines.push(if report["estimate_present"] == true {
         format!("Estimate present: {}", estimate_text(&report["estimate"]))
     } else {
@@ -1330,18 +1320,18 @@ mod tests {
             "budget_ms": 2000,
             "reads": [
                 {"step": 1, "elapsed_ms": 12, "within_budget": true,
-                 "status": {"state": "idle", "nozzle_temp": 21.5}},
+                 "status": {"state": "idle", "nozzle_temperature": 21.5, "bed_temperature": 60.0}},
                 {"step": 2, "elapsed_ms": 2500, "within_budget": false, "status": null},
             ],
-            "stable_state": null,
+            "stable_state": false,
             "estimate_present": false,
         });
         assert_eq!(
             check_lines(&report),
             [
-                "Read 1: idle — nozzle temp 21.5 °C — 12 ms of 2000 ms",
+                "Read 1: idle — nozzle 21.5 °C, bed 60.0 °C — 12 ms of 2000 ms",
                 "Read 2: no status — no temperatures — 2500 ms of 2000 ms — over budget",
-                "Stable state: none",
+                "Stable state: no",
                 "Estimate present: no",
             ]
         );
