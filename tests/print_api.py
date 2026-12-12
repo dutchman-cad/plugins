@@ -690,7 +690,7 @@ class PrintSmoke(unittest.TestCase):
             self.assertGreaterEqual([r for r in self.requests if r[1] == "GET" and r[2] == "/api/v1/printers"][1][0] - started, 30)
             stdout, stderr = process.communicate("quit\n", timeout=15)
             self.assertEqual(process.returncode, 0, stderr)
-            self.assertIn("1 printers idle", stdout)
+            self.assertIn("1 printer idle", stdout)
             self.assertIn("Bed is clear", stdout)
             self.assertIn("Attention", stdout)
         finally:

@@ -481,6 +481,14 @@ fn farm_counts(fleet: &[Value]) -> FarmCounts {
     }
     c
 }
+/// A count with its noun: "1 printer", "2 printers".
+fn plural(n: u64, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+/// The widget line when no printer is busy.
+fn idle_summary(printers: usize) -> String {
+    format!("{} idle", plural(printers as u64, "printer"))
+}
 /// Readable text for a slicing estimate; absent fields are omitted.
 fn estimate_text(e: &Value) -> String {
     let mut parts = vec![];
@@ -503,7 +511,7 @@ fn estimate_text(e: &Value) -> String {
         _ => {}
     }
     if let Some(n) = e["layers"].as_u64() {
-        parts.push(format!("{n} layer{}", if n == 1 { "" } else { "s" }));
+        parts.push(plural(n, "layer"));
     }
     if parts.is_empty() {
         "no details".into()
@@ -578,8 +586,13 @@ fn history_line(record: &Value) -> String {
 }
 fn farm_summary(c: &FarmCounts, queued: Option<usize>) -> String {
     let mut line = format!(
-        "{} printers: {} printing, {} idle, {} need a bed check, {} offline or error",
-        c.total, c.printing, c.idle, c.bed_check, c.offline
+        "{}: {} printing, {} idle, {} {} a bed check, {} offline or error",
+        plural(c.total as u64, "printer"),
+        c.printing,
+        c.idle,
+        c.bed_check,
+        if c.bed_check == 1 { "needs" } else { "need" },
+        c.offline
     );
     if c.other > 0 {
         line.push_str(&format!(", {} other", c.other));
@@ -989,7 +1002,7 @@ impl panel::Guest for Print {
             )
         } else {
             (
-                vec![format!("{} printers idle", fleet.len())],
+                vec![idle_summary(fleet.len())],
                 None,
                 if fleet
                     .iter()
@@ -1149,6 +1162,25 @@ mod tests {
             "7 printers: 2 printing, 1 idle, 2 need a bed check, 2 offline or error, 1 other — queue length 3"
         );
         assert!(farm_summary(&FarmCounts::default(), None).ends_with("queue length unknown"));
+    }
+
+    #[test]
+    fn counts_agree_with_their_nouns() {
+        assert_eq!(plural(0, "printer"), "0 printers");
+        assert_eq!(plural(1, "printer"), "1 printer");
+        assert_eq!(plural(2, "layer"), "2 layers");
+        let one = vec![json!({"state": "idle", "needs_clearing": true})];
+        assert_eq!(
+            farm_summary(&farm_counts(&one), Some(1)),
+            "1 printer: 0 printing, 0 idle, 1 needs a bed check, 0 offline or error — queue length 1"
+        );
+        let two = [one.clone(), one].concat();
+        assert_eq!(
+            farm_summary(&farm_counts(&two), Some(2)),
+            "2 printers: 0 printing, 0 idle, 2 need a bed check, 0 offline or error — queue length 2"
+        );
+        assert_eq!(idle_summary(1), "1 printer idle");
+        assert_eq!(idle_summary(2), "2 printers idle");
     }
 
     #[test]
