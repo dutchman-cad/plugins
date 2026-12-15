@@ -198,7 +198,6 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
     }
     let key = challenge_key(entry, params);
     save(&key, &Value::Null)?;
-    save(&format!("blocked_{entry}"), &json!(true))?;
     let mut challenge = if entry == "dispatch" {
         api_body(
             &format!("/api/v1/queue/{}/confirmations", encode(queue_id(params)?)),
@@ -232,7 +231,6 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
     if entry == "dispatch" {
         challenge["queue"] = params["queue"].clone();
     }
-    save(&format!("blocked_{entry}"), &Value::Null)?;
     save(&key, &challenge)?;
     Ok(challenge)
 }
@@ -257,12 +255,12 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     }
     save(&challenge_key(entry, params), &Value::Null)?;
     save("review_pending", &Value::Null)?;
-    // Any ambiguous or refused result consumes the review. Rendering must not retry it.
-    save(&format!("blocked_{entry}"), &json!(true))?;
     let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
-    let value = checked(status, value)?;
-    save(&format!("blocked_{entry}"), &Value::Null)?;
-    Ok(value)
+    if status == 409 {
+        // Reconcile through a read only. A new press and approval are required.
+        save("review_pending", &json!({"entry": entry, "params": params}))?;
+    }
+    checked(status, value)
 }
 fn execute(entry: &str, params: &Value) -> Result<Value, E> {
     if entry == "review" {
@@ -484,10 +482,6 @@ fn reviewed_button_params(
     enabled: bool,
     params: &Value,
 ) {
-    if load(&format!("blocked_{entry}")) == true {
-        items.push(button(id, label, false));
-        return;
-    }
     if enabled {
         let mut challenge = load(&challenge_key(entry, params));
         if !challenge_matches(&challenge, params) {
@@ -1072,7 +1066,15 @@ impl panel::Guest for Print {
             })(),
             panel::Event::Executed(e) => match e.outcome {
                 Ok(_) => printers().map(|_| ()),
-                Err(e) => Err(E::Failed(e)),
+                Err(e) => {
+                    let pending = load("review_pending");
+                    save("review_pending", &Value::Null)?;
+                    if let Some(entry) = pending["entry"].as_str() {
+                        let _ = printers();
+                        let _ = review(entry, &pending["params"]);
+                    }
+                    Err(E::Failed(e))
+                }
             },
             _ => Ok(()),
         };
@@ -1282,9 +1284,6 @@ mod tests {
         let error = machine("/api/v1/printers/bench/pause", "pause", &params).unwrap_err();
         assert_eq!(message(error), expected);
         assert!(load("challenge_pause").is_null());
-        let mut items = vec![];
-        reviewed_button_params(&mut items, "pause", "pause", "Pause", true, &params);
-        assert!(matches!(items.as_slice(), [panel::Item::Button(b)] if !b.enabled));
         REPLIES.with(|v| assert!(v.borrow().is_empty()));
     }
     fn reply(status: u16, body: &[u8]) -> Result<net::Response, E> {
@@ -1295,7 +1294,7 @@ mod tests {
         })
     }
     #[test]
-    fn api_refusals_preserve_messages_and_disable_repeat() {
+    fn api_refusals_preserve_messages_and_use_up_the_confirmation() {
         for status in [400, 409, 422, 429] {
             failed_command(
                 reply(
@@ -1307,7 +1306,7 @@ mod tests {
         }
     }
     #[test]
-    fn api_unavailable_preserves_message_and_disables_repeat() {
+    fn api_unavailable_preserves_message_and_use_up_the_confirmation() {
         failed_command(
             reply(
                 503,
@@ -1317,14 +1316,14 @@ mod tests {
         );
     }
     #[test]
-    fn api_not_found_preserves_message_and_disables_repeat() {
+    fn api_not_found_preserves_message_and_use_up_the_confirmation() {
         failed_command(
             reply(404, br#"{"error":"Printer missing. Refresh the list."}"#),
             "Printer missing. Refresh the list.",
         );
     }
     #[test]
-    fn api_auth_preserves_message_and_disables_repeat() {
+    fn api_auth_preserves_message_and_use_up_the_confirmation() {
         for status in [401, 403] {
             failed_command(
                 reply(status, br#"{"error":"Access denied. Check credentials."}"#),
@@ -1333,14 +1332,14 @@ mod tests {
         }
     }
     #[test]
-    fn api_server_error_preserves_message_and_disables_repeat() {
+    fn api_server_error_preserves_message_and_use_up_the_confirmation() {
         failed_command(
             reply(500, br#"{"error":"Service failed. Check its logs."}"#),
             "Service failed. Check its logs.",
         );
     }
     #[test]
-    fn api_malformed_json_disables_repeat() {
+    fn api_malformed_json_uses_up_the_confirmation() {
         failed_command(
             reply(200, b"{"),
             "Print service returned malformed JSON. Check the service before trying again.",
@@ -1351,7 +1350,7 @@ mod tests {
         );
     }
     #[test]
-    fn api_timeout_disables_repeat() {
+    fn api_timeout_uses_up_the_confirmation() {
         failed_command(
             Err(E::Failed("Request timed out. Check the service.".into())),
             "Request timed out. Check the service.",
