@@ -2,8 +2,12 @@
 wit_bindgen::generate!({ path: "../../wit", world: "panel-plugin" });
 use exports::solidcraft::plugin::{command, panel};
 use serde_json::{Value, json};
-use solidcraft::plugin::{host, net, store, types::PluginError as E};
+use solidcraft::plugin::{host, types::PluginError as E};
+#[cfg(not(test))]
+use solidcraft::plugin::{net, store};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use tests::{net, store};
 struct Print;
 fn invalid(s: impl ToString) -> E {
     E::Invalid(s.to_string())
@@ -67,25 +71,63 @@ fn request_method(
             quality: net::MeshQuality::Standard,
         }),
     })?;
-    let value = if response.body.is_empty() {
+    decode_response(response.status, &response.body)
+}
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+fn decode_response(status: u16, body: &[u8]) -> Result<(u16, Value), E> {
+    if body.len() > MAX_RESPONSE {
+        return Err(invalid(
+            "Print service response is too large. Check the service before trying again.",
+        ));
+    }
+    let value = if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&response.body).map_err(invalid)?
+        match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(_) if !(200..300).contains(&status) => Value::Null,
+            Err(_) => {
+                return Err(invalid(
+                    "Print service returned malformed JSON. Check the service before trying again.",
+                ));
+            }
+        }
     };
-    Ok((response.status, value))
+    Ok((status, value))
 }
 fn checked(status: u16, value: Value) -> Result<Value, E> {
     if !(200..300).contains(&status) {
+        let fallback = match status {
+            401 | 403 => {
+                "Print service denied access. Check your authorization before trying again."
+            }
+            404 => {
+                "Print service could not find the requested item. Refresh its status before trying again."
+            }
+            409 | 422 => {
+                "Print service refused the command. Refresh its status and request a new review."
+            }
+            408 | 504 => "Print service request timed out. Check its status before trying again.",
+            503 => "Print service is unavailable. Check the service before trying again.",
+            500..=599 => {
+                "Print service encountered a server error. Check the service before trying again."
+            }
+            _ => "Print service request failed. Check its status before trying again.",
+        };
         return Err(E::Failed(
             value
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("Print service request failed")
-                .into(),
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback)
+                .chars()
+                .take(1024)
+                .collect(),
         ));
     }
     Ok(value)
 }
+
 fn printers() -> Result<Value, E> {
     let value = api("/api/v1/printers", false, false)?;
     if !value.is_array() {
@@ -156,6 +198,7 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
     }
     let key = challenge_key(entry, params);
     save(&key, &Value::Null)?;
+    save(&format!("blocked_{entry}"), &json!(true))?;
     let mut challenge = if entry == "dispatch" {
         api_body(
             &format!("/api/v1/queue/{}/confirmations", encode(queue_id(params)?)),
@@ -189,6 +232,7 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
     if entry == "dispatch" {
         challenge["queue"] = params["queue"].clone();
     }
+    save(&format!("blocked_{entry}"), &Value::Null)?;
     save(&key, &challenge)?;
     Ok(challenge)
 }
@@ -213,12 +257,12 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     }
     save(&challenge_key(entry, params), &Value::Null)?;
     save("review_pending", &Value::Null)?;
+    // Any ambiguous or refused result consumes the review. Rendering must not retry it.
+    save(&format!("blocked_{entry}"), &json!(true))?;
     let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
-    if status == 409 {
-        // Reconcile through a read only. A new press and approval are required.
-        save("review_pending", &json!({"entry": entry, "params": params}))?;
-    }
-    checked(status, value)
+    let value = checked(status, value)?;
+    save(&format!("blocked_{entry}"), &Value::Null)?;
+    Ok(value)
 }
 fn execute(entry: &str, params: &Value) -> Result<Value, E> {
     if entry == "review" {
@@ -440,6 +484,10 @@ fn reviewed_button_params(
     enabled: bool,
     params: &Value,
 ) {
+    if load(&format!("blocked_{entry}")) == true {
+        items.push(button(id, label, false));
+        return;
+    }
     if enabled {
         let mut challenge = load(&challenge_key(entry, params));
         if !challenge_matches(&challenge, params) {
@@ -1024,15 +1072,7 @@ impl panel::Guest for Print {
             })(),
             panel::Event::Executed(e) => match e.outcome {
                 Ok(_) => printers().map(|_| ()),
-                Err(e) => {
-                    let pending = load("review_pending");
-                    save("review_pending", &Value::Null)?;
-                    if let Some(entry) = pending["entry"].as_str() {
-                        let _ = printers();
-                        let _ = review(entry, &pending["params"]);
-                    }
-                    Err(E::Failed(e))
-                }
+                Err(e) => Err(E::Failed(e)),
             },
             _ => Ok(()),
         };
@@ -1200,8 +1240,150 @@ mod component_exports {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    use std::cell::RefCell;
+    thread_local! {
+        static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
+        static REPLIES: RefCell<std::collections::VecDeque<Result<solidcraft::plugin::net::Response, E>>> = RefCell::default();
+    }
+    pub mod store {
+        use super::*;
+        pub fn get(key: &str) -> Result<Option<Vec<u8>>, E> {
+            Ok(VALUES.with(|v| v.borrow().get(key).cloned()))
+        }
+        pub fn set(key: &str, value: &[u8]) -> Result<(), E> {
+            VALUES.with(|v| v.borrow_mut().insert(key.into(), value.into()));
+            Ok(())
+        }
+    }
+    pub mod net {
+        use super::*;
+        pub use crate::solidcraft::plugin::net::{
+            MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
+        };
+        pub fn fetch(req: &Request) -> Result<Response, E> {
+            assert_eq!(req.url, "local:dutchman-print/api/v1/printers/bench/pause");
+            assert!(matches!(req.method, Method::Post));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&req.body).unwrap(),
+                json!({"confirmation": "token"})
+            );
+            REPLIES.with(|v| v.borrow_mut().pop_front().expect("unexpected API request"))
+        }
+    }
+    fn failed_command(reply: Result<net::Response, E>, expected: &str) {
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().push_back(reply));
+        let params = json!({"printer": "bench", "confirmation": "token", "summary": "Pause bench"});
+        save("challenge_pause", &json!({"id": "token", "summary": "Pause bench", "printer": "bench", "expires_at": now() + 600})).unwrap();
+        let error = machine("/api/v1/printers/bench/pause", "pause", &params).unwrap_err();
+        assert_eq!(message(error), expected);
+        assert!(load("challenge_pause").is_null());
+        let mut items = vec![];
+        reviewed_button_params(&mut items, "pause", "pause", "Pause", true, &params);
+        assert!(matches!(items.as_slice(), [panel::Item::Button(b)] if !b.enabled));
+        REPLIES.with(|v| assert!(v.borrow().is_empty()));
+    }
+    fn reply(status: u16, body: &[u8]) -> Result<net::Response, E> {
+        Ok(net::Response {
+            status,
+            headers: vec![],
+            body: body.into(),
+        })
+    }
+    #[test]
+    fn api_refusals_preserve_messages_and_disable_repeat() {
+        for status in [400, 409, 422, 429] {
+            failed_command(
+                reply(
+                    status,
+                    br#"{"error":"Bed needs inspection. Check the printer."}"#,
+                ),
+                "Bed needs inspection. Check the printer.",
+            );
+        }
+    }
+    #[test]
+    fn api_unavailable_preserves_message_and_disables_repeat() {
+        failed_command(
+            reply(
+                503,
+                br#"{"error":"Backend unavailable. Check the service."}"#,
+            ),
+            "Backend unavailable. Check the service.",
+        );
+    }
+    #[test]
+    fn api_not_found_preserves_message_and_disables_repeat() {
+        failed_command(
+            reply(404, br#"{"error":"Printer missing. Refresh the list."}"#),
+            "Printer missing. Refresh the list.",
+        );
+    }
+    #[test]
+    fn api_auth_preserves_message_and_disables_repeat() {
+        for status in [401, 403] {
+            failed_command(
+                reply(status, br#"{"error":"Access denied. Check credentials."}"#),
+                "Access denied. Check credentials.",
+            );
+        }
+    }
+    #[test]
+    fn api_server_error_preserves_message_and_disables_repeat() {
+        failed_command(
+            reply(500, br#"{"error":"Service failed. Check its logs."}"#),
+            "Service failed. Check its logs.",
+        );
+    }
+    #[test]
+    fn api_malformed_json_disables_repeat() {
+        failed_command(
+            reply(200, b"{"),
+            "Print service returned malformed JSON. Check the service before trying again.",
+        );
+        failed_command(
+            reply(503, b"<html>unavailable</html>"),
+            "Print service is unavailable. Check the service before trying again.",
+        );
+    }
+    #[test]
+    fn api_timeout_disables_repeat() {
+        failed_command(
+            Err(E::Failed("Request timed out. Check the service.".into())),
+            "Request timed out. Check the service.",
+        );
+        failed_command(
+            reply(504, b""),
+            "Print service request timed out. Check its status before trying again.",
+        );
+    }
+    #[test]
+    fn api_empty_errors_have_actionable_fallbacks() {
+        for (status, expected) in [
+            (
+                401,
+                "Print service denied access. Check your authorization before trying again.",
+            ),
+            (
+                404,
+                "Print service could not find the requested item. Refresh its status before trying again.",
+            ),
+            (
+                409,
+                "Print service refused the command. Refresh its status and request a new review.",
+            ),
+            (
+                500,
+                "Print service encountered a server error. Check the service before trying again.",
+            ),
+        ] {
+            failed_command(reply(status, br#"{"error":" "}"#), expected);
+        }
+    }
 
     #[test]
     fn queue_review_binds_entry_printer_job_and_expiry() {
