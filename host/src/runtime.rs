@@ -1374,24 +1374,10 @@ mod tests {
         second.mesh = Some(mesh());
         assert!(matches!(state.fetch(second).await, Err(E::Limit(_))));
     }
-    #[tokio::test]
-    async fn trap_timeout_and_memory_breach_get_fresh_instances() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut m: serde_json::Value =
-            serde_json::from_str(include_str!("../../examples/pilot/plugin.json")).unwrap();
-        m["component"] = serde_json::json!("test.wasm");
-        m["limits"] = serde_json::json!({"memory_mib":16,"transaction_seconds":1});
-        m["entries"] = serde_json::json!(
-            ["ok", "trap", "loop", "grow"]
-                .into_iter()
-                .map(|name| serde_json::json!({"name":name,"label":name}))
-                .collect::<Vec<_>>()
-        );
-        std::fs::write(dir.path().join("plugin.json"), m.to_string()).unwrap();
-        let wat = r#"(component
+    const FAILURE_COMPONENT: &str = r#"(component
             (type $error (variant (case "failed" string) (case "denied" string) (case "limit" string) (case "invalid" string)))
             (core module $m
-                (memory (export "memory") 1)
+                (memory (export "memory") 66)
                 (global $heap (mut i32) (i32.const 1024))
                 (global $count (mut i32) (i32.const 0))
                 (data (i32.const 4) "\40\00\00\00\01\00\00\00")
@@ -1405,6 +1391,13 @@ mod tests {
                     local.get 0 i32.load8_u i32.const 116 i32.eq if unreachable end
                     local.get 0 i32.load8_u i32.const 108 i32.eq if (loop $forever br $forever) end
                     local.get 0 i32.load8_u i32.const 103 i32.eq if i32.const 257 memory.grow drop end
+                    local.get 0 i32.load8_u i32.const 109 i32.eq if
+                        i32.const 64 i32.const 120 i32.store8
+                    end
+                    local.get 0 i32.load8_u i32.const 111 i32.eq
+                    local.get 1 i32.const 9 i32.eq i32.and if
+                        i32.const 8 i32.const 4194305 i32.store
+                    end
                     i32.const 0))
             (core instance $i (instantiate $m))
             (alias core export $i "memory" (core memory $memory))
@@ -1414,12 +1407,108 @@ mod tests {
                 (canon lift (core func $execute-core) (memory $memory) (realloc $realloc)))
             (instance (export "solidcraft:plugin/command@0.1.0") (export "plugin-error" (type $error)) (export "execute" (func $execute)))
         )"#;
-        std::fs::write(dir.path().join("test.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    /// Rejection must leave the loader usable for the next plugin.
+    #[tokio::test]
+    async fn rejected_loads_do_not_poison_the_host() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.lane");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(&scratch).unwrap();
+        let path = dir.path().join("plugin.json");
+        let original: serde_json::Value =
+            serde_json::from_str(include_str!("../../examples/pilot/plugin.json")).unwrap();
+        let mut listing = original.clone();
+        listing.as_object_mut().unwrap().remove("component");
+        for (contents, component, expected) in [
+            ("{".to_string(), Vec::new(), "Invalid plugin.json"),
+            (" ".repeat(16385), Vec::new(), "Manifest exceeds 16 KiB"),
+            (
+                {
+                    let mut m = original.clone();
+                    m["api"] = serde_json::json!("99");
+                    m.to_string()
+                },
+                Vec::new(),
+                "Unsupported API",
+            ),
+            (
+                listing.to_string(),
+                Vec::new(),
+                "Listing-only plugin has no component",
+            ),
+            (
+                original.to_string(),
+                vec![0; 16 * MIB + 1],
+                "Component exceeds size limit",
+            ),
+            (
+                original.to_string(),
+                wat::parse_str(
+                    "(component (instance (export \"solidcraft:plugin/command@99.0.0\")))",
+                )
+                .unwrap(),
+                "Component exports a different plugin world",
+            ),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            std::fs::write(
+                dir.path().join(original["component"].as_str().unwrap()),
+                component,
+            )
+            .unwrap();
+            let error = Plugin::load(dir.path(), true, true).await.err().unwrap();
+            assert_eq!(error.to_string(), expected);
+            std::fs::write(&path, original.to_string()).unwrap();
+            assert_eq!(
+                Manifest::read(dir.path()).unwrap().api.as_deref(),
+                Some("0.1")
+            );
+            std::fs::write(
+                dir.path().join(original["component"].as_str().unwrap()),
+                wat::parse_str(FAILURE_COMPONENT).unwrap(),
+            )
+            .unwrap();
+            assert!(Plugin::load(dir.path(), true, true).await.is_ok());
+        }
+    }
+    #[tokio::test]
+    async fn trap_timeout_and_memory_breach_get_fresh_instances() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.lane");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(&scratch).unwrap();
+        let mut m: serde_json::Value =
+            serde_json::from_str(include_str!("../../examples/pilot/plugin.json")).unwrap();
+        m["component"] = serde_json::json!("test.wasm");
+        m["limits"] = serde_json::json!({"memory_mib":16,"transaction_seconds":5});
+        m["entries"] = serde_json::json!(
+            ["ok", "trap", "loop", "grow", "malformed", "oversized"]
+                .into_iter()
+                .map(|name| serde_json::json!({"name":name,"label":name}))
+                .collect::<Vec<_>>()
+        );
+        std::fs::write(dir.path().join("plugin.json"), m.to_string()).unwrap();
+
+        std::fs::write(
+            dir.path().join("test.wasm"),
+            wat::parse_str(FAILURE_COMPONENT).unwrap(),
+        )
+        .unwrap();
         let mut plugin = Plugin::load(dir.path(), true, true).await.unwrap();
         plugin.version_dir = dir.path().join("versions");
         assert_eq!(plugin.run("ok", "{}", None).await.unwrap(), "1");
-        for entry in ["trap", "loop", "grow"] {
-            assert!(plugin.run(entry, "{}", None).await.is_err(), "{entry}");
+        for entry in ["trap", "loop", "grow", "malformed", "oversized"] {
+            let error = plugin.run(entry, "{}", None).await.unwrap_err();
+            match entry {
+                "trap" => {
+                    let trap = error.downcast_ref::<wasmtime::Trap>().unwrap();
+                    assert_eq!(*trap, wasmtime::Trap::UnreachableCodeReached);
+                    assert_eq!(trap.to_string(), "wasm `unreachable` instruction executed");
+                }
+                "loop" => assert_eq!(error.to_string(), "limit: call deadline"),
+                "grow" => assert_eq!(error.root_cause().to_string(), "limit: total linear memory"),
+                "malformed" => assert_eq!(error.to_string(), "expected value at line 1 column 1"),
+                "oversized" => assert_eq!(error.to_string(), "JSON exceeds 4 MiB"),
+                _ => unreachable!(),
+            }
             assert_eq!(
                 plugin.run("ok", "{}", None).await.unwrap(),
                 "1",
