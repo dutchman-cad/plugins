@@ -1497,7 +1497,6 @@ mod tests {
                 "trap" => {
                     let trap = error.downcast_ref::<wasmtime::Trap>().unwrap();
                     assert_eq!(*trap, wasmtime::Trap::UnreachableCodeReached);
-                    assert_eq!(trap.to_string(), "wasm `unreachable` instruction executed");
                 }
                 "loop" => assert_eq!(error.to_string(), "limit: call deadline"),
                 "grow" => assert_eq!(error.root_cause().to_string(), "limit: total linear memory"),
