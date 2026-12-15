@@ -1410,9 +1410,7 @@ mod tests {
     /// Rejection must leave the loader usable for the next plugin.
     #[tokio::test]
     async fn rejected_loads_do_not_poison_the_host() {
-        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.lane");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let dir = tempfile::tempdir_in(&scratch).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plugin.json");
         let original: serde_json::Value =
             serde_json::from_str(include_str!("../../examples/pilot/plugin.json")).unwrap();
@@ -1472,9 +1470,7 @@ mod tests {
     }
     #[tokio::test]
     async fn trap_timeout_and_memory_breach_get_fresh_instances() {
-        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.lane");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let dir = tempfile::tempdir_in(&scratch).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let mut m: serde_json::Value =
             serde_json::from_str(include_str!("../../examples/pilot/plugin.json")).unwrap();
         m["component"] = serde_json::json!("test.wasm");
