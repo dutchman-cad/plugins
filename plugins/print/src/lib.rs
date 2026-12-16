@@ -2,8 +2,12 @@
 wit_bindgen::generate!({ path: "../../wit", world: "panel-plugin" });
 use exports::solidcraft::plugin::{command, panel};
 use serde_json::{Value, json};
-use solidcraft::plugin::{host, net, store, types::PluginError as E};
+use solidcraft::plugin::types::PluginError as E;
+#[cfg(not(test))]
+use solidcraft::plugin::{host, net, store};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use tests::{host, net, store};
 struct Print;
 fn invalid(s: impl ToString) -> E {
     E::Invalid(s.to_string())
@@ -67,25 +71,63 @@ fn request_method(
             quality: net::MeshQuality::Standard,
         }),
     })?;
-    let value = if response.body.is_empty() {
+    decode_response(response.status, &response.body)
+}
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+fn decode_response(status: u16, body: &[u8]) -> Result<(u16, Value), E> {
+    if body.len() > MAX_RESPONSE {
+        return Err(invalid(
+            "Print service response is too large. Check the service before trying again.",
+        ));
+    }
+    let value = if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&response.body).map_err(invalid)?
+        match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(_) if !(200..300).contains(&status) => Value::Null,
+            Err(_) => {
+                return Err(invalid(
+                    "Print service returned malformed JSON. Check the service before trying again.",
+                ));
+            }
+        }
     };
-    Ok((response.status, value))
+    Ok((status, value))
 }
 fn checked(status: u16, value: Value) -> Result<Value, E> {
     if !(200..300).contains(&status) {
+        let fallback = match status {
+            401 | 403 => {
+                "Print service denied access. Check your authorization before trying again."
+            }
+            404 => {
+                "Print service could not find the requested item. Refresh its status before trying again."
+            }
+            409 | 422 => {
+                "Print service refused the command. Refresh its status and request a new review."
+            }
+            408 | 504 => "Print service request timed out. Check its status before trying again.",
+            503 => "Print service is unavailable. Check the service before trying again.",
+            500..=599 => {
+                "Print service encountered a server error. Check the service before trying again."
+            }
+            _ => "Print service request failed. Check its status before trying again.",
+        };
         return Err(E::Failed(
             value
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("Print service request failed")
-                .into(),
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback)
+                .chars()
+                .take(1024)
+                .collect(),
         ));
     }
     Ok(value)
 }
+
 fn printers() -> Result<Value, E> {
     let value = api("/api/v1/printers", false, false)?;
     if !value.is_array() {
@@ -1200,9 +1242,292 @@ mod component_exports {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+    thread_local! {
+        static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
+        static REQUESTS: RefCell<Vec<String>> = RefCell::default();
+        static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
+        static REPLIES: RefCell<std::collections::VecDeque<Result<solidcraft::plugin::net::Response, E>>> = RefCell::default();
+    }
+    pub mod host {
+        use super::*;
+        pub fn schedule_refresh(_: u32) -> Result<(), E> {
+            Ok(())
+        }
+        pub fn request_execute(_: &str, _: &str) -> Result<(), E> {
+            panic!("rendering or a fresh review must not execute a command")
+        }
+    }
+    pub mod store {
+        use super::*;
+        pub fn get(key: &str) -> Result<Option<Vec<u8>>, E> {
+            Ok(VALUES.with(|v| v.borrow().get(key).cloned()))
+        }
+        pub fn set(key: &str, value: &[u8]) -> Result<(), E> {
+            VALUES.with(|v| v.borrow_mut().insert(key.into(), value.into()));
+            Ok(())
+        }
+    }
+    pub mod net {
+        use super::*;
+        pub use crate::solidcraft::plugin::net::{
+            MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
+        };
+        pub fn fetch(req: &Request) -> Result<Response, E> {
+            if PANEL_MOCK.with(|v| *v.borrow()) {
+                REQUESTS.with(|v| v.borrow_mut().push(req.url.clone()));
+                if let Some(reply) = REPLIES.with(|v| v.borrow_mut().pop_front()) {
+                    return reply;
+                }
+                let path = req.url.strip_prefix("local:dutchman-print").unwrap();
+                let value = match path {
+                    "/api/v1/confirmations" | "/api/v1/queue/entry/confirmations" => {
+                        assert!(matches!(req.method, Method::Post));
+                        let body: Value = serde_json::from_slice(&req.body).unwrap();
+                        json!({"id": "fresh", "summary": "Fresh review", "observed": {},
+                            "expires_at": now() + 600, "printer": "bench",
+                            "action": body["action"].as_str().unwrap_or("start"),
+                            "job": if path.contains("/queue/") { json!("job") } else { body["job"].clone() }})
+                    }
+                    "/api/v1/queue"
+                    | "/api/v1/queue/proposals"
+                    | "/api/v1/history?printer=bench&limit=5" => {
+                        assert!(matches!(req.method, Method::Get));
+                        json!([])
+                    }
+                    _ => panic!("unexpected physical command or read: {path}"),
+                };
+                return reply(200, value.to_string().as_bytes());
+            }
+            assert_eq!(req.url, "local:dutchman-print/api/v1/printers/bench/pause");
+            assert!(matches!(req.method, Method::Post));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&req.body).unwrap(),
+                json!({"confirmation": "token"})
+            );
+            REPLIES.with(|v| v.borrow_mut().pop_front().unwrap())
+        }
+    }
+    fn failed_command(reply: Result<net::Response, E>, expected: &str) {
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().push_back(reply));
+        let params = json!({"printer": "bench", "confirmation": "token", "summary": "Pause bench"});
+        save("challenge_pause", &json!({"id": "token", "summary": "Pause bench", "printer": "bench", "expires_at": now() + 600})).unwrap();
+        let error = machine("/api/v1/printers/bench/pause", "pause", &params).unwrap_err();
+        assert_eq!(message(error), expected);
+        assert!(load("challenge_pause").is_null());
+        REPLIES.with(|v| assert!(v.borrow().is_empty()));
+    }
+    fn reply(status: u16, body: &[u8]) -> Result<net::Response, E> {
+        Ok(net::Response {
+            status,
+            headers: vec![],
+            body: body.into(),
+        })
+    }
+    #[test]
+    fn api_refusals_preserve_messages_and_use_up_the_confirmation() {
+        for status in [400, 409, 422, 429] {
+            failed_command(
+                reply(
+                    status,
+                    br#"{"error":"Bed needs inspection. Check the printer."}"#,
+                ),
+                "Bed needs inspection. Check the printer.",
+            );
+        }
+    }
+    #[test]
+    fn api_unavailable_preserves_message_and_use_up_the_confirmation() {
+        failed_command(
+            reply(
+                503,
+                br#"{"error":"Backend unavailable. Check the service."}"#,
+            ),
+            "Backend unavailable. Check the service.",
+        );
+    }
+    #[test]
+    fn api_not_found_preserves_message_and_use_up_the_confirmation() {
+        failed_command(
+            reply(404, br#"{"error":"Printer missing. Refresh the list."}"#),
+            "Printer missing. Refresh the list.",
+        );
+    }
+    #[test]
+    fn api_auth_preserves_message_and_use_up_the_confirmation() {
+        for status in [401, 403] {
+            failed_command(
+                reply(status, br#"{"error":"Access denied. Check credentials."}"#),
+                "Access denied. Check credentials.",
+            );
+        }
+    }
+    #[test]
+    fn api_server_error_preserves_message_and_use_up_the_confirmation() {
+        failed_command(
+            reply(500, br#"{"error":"Service failed. Check its logs."}"#),
+            "Service failed. Check its logs.",
+        );
+    }
+    #[test]
+    fn api_malformed_json_uses_up_the_confirmation() {
+        failed_command(
+            reply(200, b"{"),
+            "Print service returned malformed JSON. Check the service before trying again.",
+        );
+        failed_command(
+            reply(503, b"<html>unavailable</html>"),
+            "Print service is unavailable. Check the service before trying again.",
+        );
+    }
+    #[test]
+    fn api_timeout_uses_up_the_confirmation() {
+        failed_command(
+            Err(E::Failed("Request timed out. Check the service.".into())),
+            "Request timed out. Check the service.",
+        );
+        failed_command(
+            reply(504, b""),
+            "Print service request timed out. Check its status before trying again.",
+        );
+    }
+    #[test]
+    fn api_empty_errors_have_actionable_fallbacks() {
+        for (status, expected) in [
+            (
+                401,
+                "Print service denied access. Check your authorization before trying again.",
+            ),
+            (
+                404,
+                "Print service could not find the requested item. Refresh its status before trying again.",
+            ),
+            (
+                409,
+                "Print service refused the command. Refresh its status and request a new review.",
+            ),
+            (
+                500,
+                "Print service encountered a server error. Check the service before trying again.",
+            ),
+        ] {
+            failed_command(reply(status, br#"{"error":" "}"#), expected);
+        }
+    }
+
+    fn stop_after_failure(entry: &str) {
+        use panel::Guest;
+        for failure in ["409", "503", "timeout", "malformed"] {
+            for state in ["printing", "paused"] {
+                VALUES.with(|v| v.borrow_mut().clear());
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                REPLIES.with(|v| v.borrow_mut().clear());
+                PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+                save("printer", &json!("bench")).unwrap();
+                save(
+                    "printers",
+                    &json!([{"id": "bench", "name": "Bench", "state": state, "job_id": "job"}]),
+                )
+                .unwrap();
+                save(
+                    "job",
+                    &json!({"id": "job", "printer": "bench", "state": "ready"}),
+                )
+                .unwrap();
+                let mut params =
+                    json!({"printer": "bench", "confirmation": "old", "summary": "Old review"});
+                if matches!(entry, "print" | "cancel" | "dispatch") {
+                    params["job"] = json!("job");
+                }
+                if entry == "dispatch" {
+                    params["queue"] = json!("entry");
+                }
+                let mut challenge = params.clone();
+                challenge["id"] = json!("old");
+                challenge["expires_at"] = json!(now() + 600);
+                save(&challenge_key(entry, &params), &challenge).unwrap();
+                let failed = match failure {
+                    "409" => reply(409, br#"{"error":"Review again."}"#),
+                    "503" => reply(503, br#"{"error":"Service unavailable."}"#),
+                    "timeout" => Err(E::Failed("Request timed out. Check the service.".into())),
+                    _ => reply(200, b"{"),
+                };
+                REPLIES.with(|v| v.borrow_mut().push_back(failed));
+                assert!(
+                    <Print as command::Guest>::execute(entry.into(), params.to_string()).is_err()
+                );
+                assert!(
+                    load(&challenge_key(entry, &params)).is_null(),
+                    "{entry}/{failure}/{state}"
+                );
+                REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+                // An old approval can never replay the physical action.
+                assert!(execute(entry, &params).is_err());
+                REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                let items = Print::render();
+                assert!(
+                    items.iter().any(|item| matches!(item,
+                    panel::Item::Button(b) if b.id == "stop" && b.enabled)),
+                    "{entry}/{failure}/{state}"
+                );
+                // The mock rejects every physical route during rendering.
+                // Clear the rendered review to model an expired or missing review on press.
+                save(&challenge_key(entry, &params), &Value::Null).unwrap();
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                Print::handle(panel::Event::Action(panel::Action {
+                    id: if entry == "dispatch" {
+                        "dispatch:entry".into()
+                    } else {
+                        entry.into()
+                    },
+                    inputs: vec![],
+                    camera: None,
+                }))
+                .unwrap();
+                if entry == "dispatch" {
+                    // Dispatch refreshes its proposal on render; explicitly request that review.
+                    review(entry, &params).unwrap();
+                }
+                assert_eq!(load(&challenge_key(entry, &params))["id"], "fresh");
+                REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+                PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+            }
+        }
+    }
+    #[test]
+    fn start_failures_keep_stop_reachable() {
+        stop_after_failure("print");
+    }
+    #[test]
+    fn pause_failures_keep_stop_reachable() {
+        stop_after_failure("pause");
+    }
+    #[test]
+    fn resume_failures_keep_stop_reachable() {
+        stop_after_failure("resume");
+    }
+    #[test]
+    fn cancel_failures_keep_stop_reachable() {
+        stop_after_failure("cancel");
+    }
+    #[test]
+    fn stop_failures_keep_stop_reachable() {
+        stop_after_failure("stop");
+    }
+    #[test]
+    fn clear_failures_keep_stop_reachable() {
+        stop_after_failure("clear");
+    }
+    #[test]
+    fn dispatch_failures_keep_stop_reachable() {
+        stop_after_failure("dispatch");
+    }
     #[test]
     fn queue_review_binds_entry_printer_job_and_expiry() {
         let params = json!({"queue": "entry/one", "printer": "bench", "job": "bound-job"});
