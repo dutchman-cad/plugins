@@ -325,3 +325,8 @@ buildq run plugins "$PWD" -- cargo --config "env.TMPDIR=\"$scratch_dir\"" test -
 
 The Cargo smoke launcher is ignored in ordinary unit-test runs. `tests/live` is
 separate.
+
+Print API failures show the service's own message. A missing or unreadable error body shows
+an explanation for its status, and an unreadable success reply is refused. Every physical
+command uses up its confirmation, even when it fails or times out: trying again needs a
+fresh review and another press. The panel never repeats a command by itself.
