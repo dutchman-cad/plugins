@@ -207,7 +207,10 @@ Each entry records the section, question, and this reference host's choice.
     action is retried automatically. A 409 saying "The service restarted. Ask
     for a new confirmation." is shown unchanged and invalidates cached reviews,
     rather than recording a dispatched command. The next click asks for fresh
-    approval; Stop remains available with a fresh review too.
+    approval; Stop remains available with a fresh review too. Stop, Cancel,
+    Pause and Resume errors with sent: false retain the service text and say
+    nothing happened at the printer, consume the review and refresh status.
+    Without that field, the existing uncertain-outcome behavior is preserved.
 22. **Build dependencies — cadmpeg revision.**
     Importer dependencies use fb1cd0a, matching the sibling Dutchman core. Mixed
     revisions produce incompatible CADIR and report types. The geometry-only

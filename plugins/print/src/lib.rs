@@ -292,7 +292,9 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     save(&challenge_key(entry, params), &Value::Null)?;
     save("review_pending", &Value::Null)?;
     let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
-    if status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
+    let not_sent = value["sent"] == false
+        && matches!(entry, "stop" | "cancel" | "pause" | "resume");
+    if not_sent || status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
     }
@@ -304,9 +306,19 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         ] {
             save(&format!("challenge_{action}"), &Value::Null)?;
         }
-        return Err(invalid(SERVICE_RESTARTED));
+        return Err(invalid(if not_sent {
+            format!("{SERVICE_RESTARTED} Nothing happened at the printer.")
+        } else {
+            SERVICE_RESTARTED.to_string()
+        }));
     }
-    checked(status, value)
+    let result = checked(status, value);
+    if not_sent {
+        return result.map_err(|error| {
+            invalid(format!("{} Nothing happened at the printer.", message(error)))
+        });
+    }
+    result
 }
 const SERVICE_RESTARTED: &str = "The service restarted. Ask for a new confirmation.";
 fn service_restarted(status: u16, value: &Value) -> bool {
@@ -1574,6 +1586,71 @@ mod tests {
     }
 
     #[test]
+    fn not_sent_refreshes_status_and_requires_a_new_control_review() {
+        use panel::Guest;
+        const REFUSAL: &str = "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.";
+        for entry in ["stop", "cancel", "pause", "resume"] {
+            for (status, sent) in [(409, Some(false)), (503, Some(false)), (504, Some(false))] {
+                VALUES.with(|v| v.borrow_mut().clear());
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                REPLIES.with(|v| v.borrow_mut().clear());
+                PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+                let fleet = json!([{"id": "bench", "state": "printing", "job_id": "job"}]);
+                save("printer", &json!("bench")).unwrap();
+                save("printers", &fleet).unwrap();
+                save(
+                    "job",
+                    &json!({"id": "job", "printer": "bench", "state": "printing"}),
+                )
+                .unwrap();
+                let params = json!({"printer": "bench", "job": if entry == "cancel" { json!("job") } else { Value::Null },
+                    "confirmation": "old", "summary": "Old review"});
+                let mut challenge = params.clone();
+                challenge["id"] = json!("old");
+                challenge["expires_at"] = json!(now() + 600);
+                save(&challenge_key(entry, &params), &challenge).unwrap();
+                let mut body = json!({"error": REFUSAL});
+                if let Some(sent) = sent {
+                    body["sent"] = json!(sent);
+                }
+                REPLIES.with(|v| {
+                    v.borrow_mut().push_back(reply(status, body.to_string().as_bytes()))
+                });
+                let error = message(machine("/unused", entry, &params).unwrap_err());
+                let expected = if sent == Some(false) {
+                    format!("{REFUSAL} Nothing happened at the printer.")
+                } else {
+                    REFUSAL.to_string()
+                };
+                assert_eq!(error, expected);
+                assert!(load(&challenge_key(entry, &params)).is_null());
+                REPLIES.with(|v| {
+                    v.borrow_mut()
+                        .push_back(reply(200, fleet.to_string().as_bytes()))
+                });
+                Print::handle(panel::Event::Executed(panel::Executed {
+                    entry: entry.into(),
+                    outcome: Err(error),
+                }))
+                .unwrap();
+                assert_eq!(load("error"), expected);
+                assert_eq!(load(&challenge_key(entry, &params))["id"], "fresh");
+                REQUESTS.with(|v| {
+                    assert!(
+                        v.borrow()
+                            .iter()
+                            .any(|url| url.ends_with("/api/v1/printers"))
+                    )
+                });
+                assert!(Print::render().iter().any(|item| matches!(item,
+                    panel::Item::Button(b) if b.id == "stop" && b.enabled)));
+                REPLIES.with(|v| assert!(v.borrow().is_empty()));
+                PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+            }
+        }
+    }
+
+    #[test]
     fn deadline_refusals_refresh_status_and_require_a_new_stop_or_cancel_review() {
         use panel::Guest;
         const REFUSAL: &str = "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.";
@@ -1629,6 +1706,21 @@ mod tests {
                 REPLIES.with(|v| assert!(v.borrow().is_empty()));
                 PANEL_MOCK.with(|v| *v.borrow_mut() = false);
             }
+        }
+    }
+
+    #[test]
+    fn absent_sent_keeps_uncertain_outcome_for_all_controls() {
+        for entry in ["stop", "cancel", "pause", "resume"] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            let params = json!({"printer": "bench", "confirmation": "token", "summary": "Review"});
+            save(&challenge_key(entry, &params),
+                &json!({"id": "token", "summary": "Review", "printer": "bench", "expires_at": now() + 600})).unwrap();
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(503, br#"{"error":"Service unavailable."}"#)));
+            assert_eq!(message(machine("/unused", entry, &params).unwrap_err()), "Service unavailable.");
+            assert!(load(&challenge_key(entry, &params)).is_null());
+            assert_eq!(!load("review_pending").is_null(), matches!(entry, "stop" | "cancel"));
         }
     }
 
