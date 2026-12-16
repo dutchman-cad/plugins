@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 wit_bindgen::generate!({ path: "../../wit", world: "panel-plugin" });
 use exports::solidcraft::plugin::{command, panel};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use solidcraft::plugin::types::PluginError as E;
 #[cfg(not(test))]
 use solidcraft::plugin::{host, net, store};
@@ -292,7 +292,7 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     save(&challenge_key(entry, params), &Value::Null)?;
     save("review_pending", &Value::Null)?;
     let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
-    if status == 409 {
+    if status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
     }
@@ -1571,6 +1571,64 @@ mod tests {
             &json!({"error": "Bed needs inspection."})
         ));
         assert!(!service_restarted(409, &Value::Null));
+    }
+
+    #[test]
+    fn deadline_refusals_refresh_status_and_require_a_new_stop_or_cancel_review() {
+        use panel::Guest;
+        const REFUSAL: &str = "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.";
+        for entry in ["stop", "cancel"] {
+            for status in [409, 503, 504] {
+                VALUES.with(|v| v.borrow_mut().clear());
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                REPLIES.with(|v| v.borrow_mut().clear());
+                PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+                let fleet = json!([{"id": "bench", "state": "printing", "job_id": "job"}]);
+                save("printer", &json!("bench")).unwrap();
+                save("printers", &fleet).unwrap();
+                save(
+                    "job",
+                    &json!({"id": "job", "printer": "bench", "state": "printing"}),
+                )
+                .unwrap();
+                let params = json!({"printer": "bench", "job": if entry == "cancel" { json!("job") } else { Value::Null },
+                    "confirmation": "old", "summary": "Old review"});
+                let mut challenge = params.clone();
+                challenge["id"] = json!("old");
+                challenge["expires_at"] = json!(now() + 600);
+                save(&challenge_key(entry, &params), &challenge).unwrap();
+                REPLIES.with(|v| {
+                    v.borrow_mut().push_back(reply(
+                        status,
+                        json!({"error": REFUSAL}).to_string().as_bytes(),
+                    ))
+                });
+                let error = message(machine("/unused", entry, &params).unwrap_err());
+                assert_eq!(error, REFUSAL);
+                assert!(load(&challenge_key(entry, &params)).is_null());
+                REPLIES.with(|v| {
+                    v.borrow_mut()
+                        .push_back(reply(200, fleet.to_string().as_bytes()))
+                });
+                Print::handle(panel::Event::Executed(panel::Executed {
+                    entry: entry.into(),
+                    outcome: Err(error),
+                }))
+                .unwrap();
+                assert_eq!(load("error"), REFUSAL);
+                assert_eq!(load(&challenge_key(entry, &params))["id"], "fresh");
+                REQUESTS.with(|v| {
+                    assert!(v
+                        .borrow()
+                        .iter()
+                        .any(|url| url.ends_with("/api/v1/printers")))
+                });
+                assert!(Print::render().iter().any(|item| matches!(item,
+                    panel::Item::Button(b) if b.id == "stop" && b.enabled)));
+                REPLIES.with(|v| assert!(v.borrow().is_empty()));
+                PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+            }
+        }
     }
 
     #[test]
