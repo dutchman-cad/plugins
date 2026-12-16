@@ -296,6 +296,7 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
     }
+    let not_sent = value.get("sent").and_then(Value::as_bool) == Some(false);
     if service_restarted(status, &value) {
         // No command was dispatched. Every cached review belongs to the old
         // service, including Stop's; rendering obtains fresh reviews.
@@ -304,9 +305,21 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         ] {
             save(&format!("challenge_{action}"), &Value::Null)?;
         }
-        return Err(invalid(SERVICE_RESTARTED));
+        return Err(invalid(command_failure_text(SERVICE_RESTARTED, not_sent)));
     }
-    checked(status, value)
+    checked(status, value).map_err(|error| invalid(command_failure_text(&message(error), not_sent)))
+}
+fn command_failure_text(detail: &str, not_sent: bool) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if not_sent
+        && !["nothing was sent", "not sent", "was not sent"]
+            .iter()
+            .any(|phrase| lower.contains(*phrase))
+    {
+        format!("{detail} Nothing happened at the printer.")
+    } else {
+        detail.to_string()
+    }
 }
 const SERVICE_RESTARTED: &str = "The service restarted. Ask for a new confirmation.";
 fn service_restarted(status: u16, value: &Value) -> bool {
@@ -1520,6 +1533,44 @@ mod tests {
             message(decode_response(200, &vec![b' '; MAX_RESPONSE + 1]).unwrap_err()),
             "Print service response is too large. Check the service before trying again."
         );
+    }
+
+    #[test]
+    fn sent_false_adds_reassurance_only_when_missing() {
+        for detail in [
+            "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.",
+            "The printer connection changed after you confirmed. Nothing was sent; read fresh status and confirm again.",
+            "Pause before Stop is not confirmed. Stop was not sent; read fresh status before another action.",
+            "The printer connection was lost before the command was sent. It was not sent; read fresh status.",
+            "NOT SENT; read fresh status.",
+        ] {
+            failed_command(
+                reply(
+                    409,
+                    json!({"error": detail, "sent": false})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                detail,
+            );
+        }
+        failed_command(
+            reply(503, br#"{"error":"Backend unavailable.","sent":false}"#),
+            "Backend unavailable. Nothing happened at the printer.",
+        );
+    }
+
+    #[test]
+    fn missing_or_true_sent_does_not_claim_nothing_happened() {
+        for body in [
+            json!({"error": "Backend unavailable."}),
+            json!({"error": "Backend unavailable.", "sent": true}),
+        ] {
+            failed_command(
+                reply(503, body.to_string().as_bytes()),
+                "Backend unavailable.",
+            );
+        }
     }
 
     fn failed_command(reply: Result<net::Response, E>, expected: &str) {

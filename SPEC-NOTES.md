@@ -191,7 +191,9 @@ Each entry records the section, question, and this reference host's choice.
 21. **Print API v1 — Fleet controls.**
     The component uses the additive clear route and needs_clearing field, handles
     204 responses, encodes opaque IDs and query values, and displays companion
-    errors as plain text. Upload failures retain the service message: 500 points
+    errors as plain text. Command failures with sent=false add "Nothing happened
+    at the printer." only when the service text does not already say "nothing
+    was sent", "not sent" or "was not sent" (case-insensitive). Upload failures retain the service message: 500 points
     to checking the service, 413 asks for a smaller upload or shorter job fields,
     and 400 shows only the service's own message. Stop remains available after
     an upload failure. Physical entries require explicit printer parameters;
@@ -205,7 +207,7 @@ Each entry records the section, question, and this reference host's choice.
     Missing or empty reasons preserve the existing wording for older services;
     Stop availability is unchanged. No machine
     action is retried automatically. A 409 saying "The service restarted. Ask
-    for a new confirmation." is shown unchanged and invalidates cached reviews,
+    for a new confirmation." preserves that guidance and invalidates cached reviews,
     rather than recording a dispatched command. The next click asks for fresh
     approval; Stop remains available with a fresh review too.
 22. **Build dependencies — cadmpeg revision.**

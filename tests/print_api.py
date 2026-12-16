@@ -236,7 +236,7 @@ class PrintSmoke(unittest.TestCase):
                 case.tokens.add(values[0])
                 if case.deadline_on_action == action:
                     case.deadline_on_action = None
-                    return self.reply(case.deadline_status, {"error": "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again."})
+                    return self.reply(case.deadline_status, {"error": "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.", "sent": False})
                 if queue_entry is not None:
                     queue_entry["attempted"] = True
                     if case.backend_failure:
@@ -244,7 +244,7 @@ class PrintSmoke(unittest.TestCase):
                     else:
                         case.queue.remove(queue_entry)
                 if case.backend_failure:
-                    return self.reply(503, {"error": "Backend unavailable."})
+                    return self.reply(503, {"error": "Backend unavailable.", "sent": False})
                 if action == "clear":
                     case.needs_clearing = False
                     return self.reply(204, None)
@@ -533,6 +533,16 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(self.state, "idle")
         self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
 
+    def test_panel_unsent_backend_failure_adds_reassurance(self):
+        self.state = "printing"
+        self.job_state = "printing"
+        self.needs_clearing = False
+        self.backend_failure = True
+        run = self.run_host("panel", "print", confirm=True,
+                            input='{"id":"stop"}\nquit\n')
+        self.assertIn("Backend unavailable. Nothing happened at the printer.", run.stdout)
+        self.assertEqual(len([r for r in self.requests if r[2].endswith("/stop")]), 1)
+
     def test_panel_deadline_refusal_refreshes_and_reconfirms_stop_and_cancel(self):
         for action in ("stop", "cancel"):
             for status in (409, 503, 504):
@@ -548,6 +558,7 @@ class PrintSmoke(unittest.TestCase):
                     events += json.dumps({"id": action}) + "\nquit\n"
                     run = self.run_host("panel", "print", confirm=True, input=events)
                     self.assertIn("Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.", run.stdout)
+                    self.assertNotIn("Nothing happened at the printer.", run.stdout)
                     commands = [r for r in self.requests if r[2].endswith("/" + action)]
                     self.assertEqual(len(commands), 2)
                     self.assertNotEqual(json.loads(commands[0][4])["confirmation"],
