@@ -41,6 +41,7 @@ class PrintSmoke(unittest.TestCase):
         self.live_job_name = "Selection"
         self.backend_failure = False
         self.saved_files_error = None
+        self.upload_error = None
         self.detail = None
         self.progress = 0.25
         self.change_on_start = False
@@ -131,6 +132,9 @@ class PrintSmoke(unittest.TestCase):
                             (self.path == "/api/v1/confirmations" and action == "stop")):
                         return self.reply(500, {"error": case.saved_files_error})
                 if self.path.startswith("/api/v1/jobs?"):
+                    if case.upload_error:
+                        status, detail = case.upload_error
+                        return self.reply(status, {"error": detail})
                     if self.headers.get("Content-Type") != "model/3mf":
                         return self.reply(415, {"error": "Send model/3mf."})
                     with zipfile.ZipFile(io.BytesIO(body)) as archive:
@@ -605,6 +609,30 @@ class PrintSmoke(unittest.TestCase):
                 self.state, self.live_job_id = state, "job/one"
                 self.requests.clear()
                 self.check_only_stop_works()
+
+    def test_upload_errors_keep_service_diagnosis_and_stop_available(self):
+        for status, detail, guidance in (
+                (500, "Cannot read upload: disk failure.", "Check the service before trying again."),
+                (413, "Job name is too large.", "shorten the job fields before trying again."),
+                (400, "Broken upload.", "Try uploading the selection again.")):
+            with self.subTest(status=status):
+                self.upload_error = status, detail
+                self.state = "printing"
+                self.job_state = "ready"
+                self.requests.clear()
+                run = self.run_host(
+                    "panel", "print", confirm=True,
+                    input='{"id":"slice"}\n{"id":"stop"}\nquit\n')
+                self.assertIn(detail, run.stdout)
+                self.assertIn(guidance, run.stdout)
+                panels = run.stdout.split("Print selected bodies")[1:]
+                self.assertGreaterEqual(len(panels), 3)
+                self.assertEqual(self.panel_buttons(panels[1]).get("stop"), "true")
+                self.assertTrue(any(r[1] == "POST" and r[2].startswith("/api/v1/jobs?")
+                                    for r in self.requests))
+                self.assertEqual(sum(r[2] == "/api/v1/printers/bench/stop"
+                                     for r in self.requests), 1)
+                self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
 
     def test_service_explanation_is_printed_in_every_state(self):
         self.controls = []
