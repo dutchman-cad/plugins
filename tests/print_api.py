@@ -40,6 +40,7 @@ class PrintSmoke(unittest.TestCase):
         self.live_job_id = "job/one"
         self.live_job_name = "Selection"
         self.backend_failure = False
+        self.saved_files_error = None
         self.detail = None
         self.progress = 0.25
         self.change_on_start = False
@@ -73,6 +74,8 @@ class PrintSmoke(unittest.TestCase):
 
             def do_GET(self):
                 case.requests.append((time.monotonic(), "GET", self.path, {k.lower(): v for k, v in self.headers.items()}, b""))
+                if case.saved_files_error and self.path != "/api/v1/printers":
+                    return self.reply(500, {"error": case.saved_files_error})
                 if case.error:
                     return self.reply(503, {"error": case.error})
                 if self.path == "/api/v1/queue":
@@ -106,7 +109,10 @@ class PrintSmoke(unittest.TestCase):
                 self.reply(404, {"error": "Job expired."})
 
             def do_DELETE(self):
-                case.requests.append((time.monotonic(), "DELETE", self.path, {}, b""))
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                case.requests.append((time.monotonic(), "DELETE", self.path, {}, body))
+                if case.saved_files_error:
+                    return self.reply(500, {"error": case.saved_files_error})
                 entry_id = unquote(self.path.rsplit("/", 1)[-1])
                 case.queue[:] = [e for e in case.queue if e["id"] != entry_id]
                 self.reply(204, None)
@@ -114,6 +120,16 @@ class PrintSmoke(unittest.TestCase):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 case.requests.append((time.monotonic(), "POST", self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                if case.saved_files_error:
+                    # Only Stop and its confirmation remain available when saved
+                    # files are unreadable. Consume the body before refusing.
+                    try:
+                        action = json.loads(body).get("action") if body else None
+                    except (ValueError, AttributeError):
+                        action = None
+                    if not (self.path == "/api/v1/printers/bench/stop" or
+                            (self.path == "/api/v1/confirmations" and action == "stop")):
+                        return self.reply(500, {"error": case.saved_files_error})
                 if self.path.startswith("/api/v1/jobs?"):
                     if self.headers.get("Content-Type") != "model/3mf":
                         return self.reply(415, {"error": "Send model/3mf."})
@@ -577,6 +593,40 @@ class PrintSmoke(unittest.TestCase):
                 self.assertNotIn("monitoring only", run.stdout)
         self.assertTrue(self.reviewed_actions())
         self.assertEqual(set(self.reviewed_actions()), {"stop"})
+
+    def test_unreadable_saved_files_keep_stop_usable_after_other_requests_fail(self):
+        self.controls = ["stop"]
+        self.saved_files_error = "Saved files cannot be read. Repair the service data; Stop is still available."
+        self.detail = self.saved_files_error
+        self.state = "attention"
+        self.requests.clear()
+        # Both a read and a preparation fail before Stop is pressed.
+        # The fake refuses every route except the list and Stop flow.
+        run = self.run_host(
+            "panel", "print", confirm=True,
+            input='{"id":"check"}\n{"id":"slice"}\n{"id":"stop"}\nquit\n')
+        self.assertIn(self.detail, run.stdout)
+        panels = run.stdout.split("Print selected bodies")[1:]
+        self.assertGreaterEqual(len(panels), 4)
+        for panel in panels[:-1]:
+            self.assertIn(self.detail, panel)
+            self.assertEqual(self.panel_buttons(panel),
+                             {"slice": "true", "stop": "true"})
+        self.assertEqual(self.panel_buttons(panels[-1]),
+                         {"slice": "true", "stop": "false"})
+        self.assertEqual(set(self.reviewed_actions()), {"stop"})
+        self.assertTrue(any(r[2] == "/api/v1/printers/bench/check"
+                            for r in self.requests))
+        self.assertTrue(any(r[1] == "POST" and r[2].startswith("/api/v1/jobs?")
+                            for r in self.requests))
+        stops = [r for r in self.requests
+                 if r[2] == "/api/v1/printers/bench/stop"]
+        self.assertEqual(len(stops), 1)
+        challenge = self.challenges[json.loads(stops[0][4])["confirmation"]]
+        self.assertEqual((challenge["action"], challenge["job"]), ("stop", None))
+        self.assertFalse(any(r[2].endswith(("/start", "/pause", "/resume"))
+                             for r in self.requests))
+        self.assertEqual(self.state, "idle")
 
     def test_repetier_controls_hide_pause_resume_and_stop(self):
         self.controls = ["start", "cancel", "clear"]
