@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 wit_bindgen::generate!({ path: "../../wit", world: "panel-plugin" });
 use exports::solidcraft::plugin::{command, panel};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use solidcraft::plugin::types::PluginError as E;
 #[cfg(not(test))]
 use solidcraft::plugin::{host, net, store};
@@ -1618,10 +1618,11 @@ mod tests {
                 assert_eq!(load("error"), REFUSAL);
                 assert_eq!(load(&challenge_key(entry, &params))["id"], "fresh");
                 REQUESTS.with(|v| {
-                    assert!(v
-                        .borrow()
-                        .iter()
-                        .any(|url| url.ends_with("/api/v1/printers")))
+                    assert!(
+                        v.borrow()
+                            .iter()
+                            .any(|url| url.ends_with("/api/v1/printers"))
+                    )
                 });
                 assert!(Print::render().iter().any(|item| matches!(item,
                     panel::Item::Button(b) if b.id == "stop" && b.enabled)));
