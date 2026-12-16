@@ -598,8 +598,13 @@ class PrintSmoke(unittest.TestCase):
         self.controls = ["stop"]
         self.saved_files_error = "Saved files cannot be read. Repair the service data; Stop is still available."
         self.detail = self.saved_files_error
-        self.state = "attention"
-        self.requests.clear()
+        for state in ("attention", "printing"):
+            with self.subTest(state=state):
+                self.state, self.live_job_id = state, "job/one"
+                self.requests.clear()
+                self.check_only_stop_works()
+
+    def check_only_stop_works(self):
         # Both a read and a preparation fail before Stop is pressed.
         # The fake refuses every route except the list and Stop flow.
         run = self.run_host(

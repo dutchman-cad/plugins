@@ -600,6 +600,30 @@ fn printer_name(fleet: &[Value], id: &str) -> String {
         .unwrap_or(id)
         .into()
 }
+/// Why a printer needs a person, cannot be reached or refuses most actions. While it idles or
+/// prints, the service also passes on raw states such as `PRINTING`, which say nothing new;
+/// its explanations are sentences.
+fn printer_explanation(p: &Value) -> Option<String> {
+    const LONGEST: usize = 300;
+    let detail: String = p["detail"]
+        .as_str()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let detail = detail.trim();
+    let needed = matches!(
+        p["state"].as_str(),
+        Some("attention" | "busy" | "error" | "offline")
+    );
+    if detail.is_empty() || !(needed || detail.ends_with('.')) {
+        return None;
+    }
+    let mut explanation: String = detail.chars().take(LONGEST).collect();
+    if detail.chars().count() > LONGEST {
+        explanation.push('…');
+    }
+    Some(explanation)
+}
 /// A printer's status line: progress and time left only when the companion reports them.
 fn printer_status_line(p: &Value) -> String {
     let mut line = format!(
@@ -1221,11 +1245,8 @@ impl panel::Guest for Print {
         }
         for p in fleet.iter().take(100) {
             items.push(text(printer_status_line(p)));
-            // Say why a printer needs a person or cannot take a job right now.
-            if let (Some("attention" | "busy" | "error"), Some(detail)) =
-                (p["state"].as_str(), p["detail"].as_str())
-            {
-                items.push(text(short(detail)));
+            if let Some(explanation) = printer_explanation(p) {
+                items.push(text(explanation));
             }
         }
         render_farm(&mut items, &job, &selected, &fleet);
@@ -1486,6 +1507,36 @@ mod tests {
             "2026-10-31T09:11:11+02:00"
         );
         assert_eq!(time_text("yesterday"), "yesterday");
+    }
+
+    #[test]
+    fn explanations_are_whole_sentences_in_every_state() {
+        let explain = |state: &str, detail: &str| {
+            printer_explanation(&json!({"state": state, "detail": detail}))
+        };
+        let unreadable = "Cannot read simulated jobs. Remove the simulation state file to reset it. Until then only Stop works.";
+        for state in ["idle", "printing", "paused", "offline", "attention"] {
+            assert_eq!(explain(state, unreadable).as_deref(), Some(unreadable));
+        }
+        assert_eq!(
+            explain("offline", "No answer").as_deref(),
+            Some("No answer")
+        );
+        for (state, raw) in [
+            ("printing", "PRINTING"),
+            ("idle", "FINISH"),
+            ("attention", " "),
+        ] {
+            assert_eq!(explain(state, raw), None);
+        }
+        assert_eq!(
+            explain("error", "Door\u{1b} open").as_deref(),
+            Some("Door open")
+        );
+        let long = explain("attention", &"x".repeat(301)).unwrap();
+        assert_eq!(long.chars().count(), 301);
+        assert!(long.ends_with('…'));
+        assert_eq!(printer_explanation(&json!({"state": "attention"})), None);
     }
 
     #[test]
