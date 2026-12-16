@@ -439,7 +439,7 @@ class PrintSmoke(unittest.TestCase):
         self.assertTrue(self.queue[0]["attempted"])
         run = self.run_host("panel", "print", input="quit\n")
         self.assertIn("Backend unavailable.", run.stdout)
-        self.assertIn("reserved until removed", run.stdout)
+        self.assertIn("still reserves its printer", run.stdout)
         self.assertNotIn('(id=dispatch:entry/1)', run.stdout)
 
     def test_challenge_binding_expiry_replay_and_header(self):
@@ -542,6 +542,7 @@ class PrintSmoke(unittest.TestCase):
                     self.job_state = "printing"
                     self.needs_clearing = False
                     self.deadline_on_action = action
+                    self.live_job_id, self.live_job_name = "job/one", "Selection"
                     self.deadline_status = status
                     self.requests.clear()
                     events = ('{"id":"slice"}\n' if action == "cancel" else '')
@@ -566,6 +567,7 @@ class PrintSmoke(unittest.TestCase):
                 with self.subTest(action=action, status=status):
                     self.deadline_sent = False
                     self.state = "paused" if action == "resume" else "printing"
+                    self.live_job_id, self.live_job_name = "job/one", "Selection"
                     self.job_state = "printing"
                     self.needs_clearing = False
                     self.deadline_on_action = action
@@ -707,6 +709,7 @@ class PrintSmoke(unittest.TestCase):
             with self.subTest(status=status):
                 self.upload_error = status, detail
                 self.state = "printing"
+                self.live_job_id, self.live_job_name = "job/one", "Selection"
                 self.job_state = "ready"
                 self.requests.clear()
                 run = self.run_host(
@@ -735,7 +738,8 @@ class PrintSmoke(unittest.TestCase):
                     output = self.run_host("panel", "print", input="quit\n").stdout
                     self.assertIn(reason + "\n", output)
                     self.assertNotIn("\x1b", output)
-                    self.assertLess(output.index(reason), output.index("Bed is clear"))
+                    last = output.rsplit("Print selected bodies", 1)[1]
+                    self.assertLess(last.index(reason), last.index("Bed is clear"))
                     self.assertEqual(self.panel_buttons(output), self.panel_buttons(baseline))
                     self.assertIn("Bed is clear", baseline)
                     self.assertNotIn(reason, baseline)

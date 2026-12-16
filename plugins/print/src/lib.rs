@@ -289,7 +289,9 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
             "There is no current review for this action. Request a new review.",
         ));
     }
-    save(&challenge_key(entry, params), &Value::Null)?;
+    // Any attempt can change the printer, so every cached review is stale once this one is
+    // used. Without this, a Stop reviewed before a Pause went through is refused once.
+    forget_reviews()?;
     save("review_pending", &Value::Null)?;
     let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
     let not_sent =
@@ -299,13 +301,8 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         save("review_pending", &json!({"entry": entry, "params": params}))?;
     }
     if service_restarted(status, &value) {
-        // No command was dispatched. Every cached review belongs to the old
-        // service, including Stop's; rendering obtains fresh reviews.
-        for action in [
-            "print", "cancel", "pause", "resume", "clear", "stop", "dispatch",
-        ] {
-            save(&format!("challenge_{action}"), &Value::Null)?;
-        }
+        // No command was dispatched. Every cached review, Stop's included, was already
+        // dropped above; rendering obtains fresh reviews from the new service.
         return Err(invalid(if not_sent {
             format!("{SERVICE_RESTARTED} Nothing happened at the printer.")
         } else {
@@ -322,6 +319,15 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         });
     }
     result
+}
+/// Drops every cached review; rendering asks the service for fresh ones.
+fn forget_reviews() -> Result<(), E> {
+    for action in [
+        "print", "cancel", "pause", "resume", "clear", "stop", "dispatch",
+    ] {
+        save(&format!("challenge_{action}"), &Value::Null)?;
+    }
+    Ok(())
 }
 const SERVICE_RESTARTED: &str = "The service restarted. Ask for a new confirmation.";
 fn service_restarted(status: u16, value: &Value) -> bool {
