@@ -600,29 +600,31 @@ fn printer_name(fleet: &[Value], id: &str) -> String {
         .unwrap_or(id)
         .into()
 }
+/// The service's own words, which often end with what to do next. Line breaks stay, and the
+/// length keeps any text within the host's 4096-byte limit.
+fn service_text(text: &str) -> String {
+    const LONGEST: usize = 900;
+    let text: String = text
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    let text = text.trim();
+    let mut kept: String = text.chars().take(LONGEST).collect();
+    if text.chars().count() > LONGEST {
+        kept.push('…');
+    }
+    kept
+}
 /// Why a printer needs a person, cannot be reached or refuses most actions. While it idles or
 /// prints, the service also passes on raw states such as `PRINTING`, which say nothing new;
 /// its explanations are sentences.
 fn printer_explanation(p: &Value) -> Option<String> {
-    const LONGEST: usize = 300;
-    let detail: String = p["detail"]
-        .as_str()?
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    let detail = detail.trim();
+    let detail = service_text(p["detail"].as_str()?);
     let needed = matches!(
         p["state"].as_str(),
         Some("attention" | "busy" | "error" | "offline")
     );
-    if detail.is_empty() || !(needed || detail.ends_with('.')) {
-        return None;
-    }
-    let mut explanation: String = detail.chars().take(LONGEST).collect();
-    if detail.chars().count() > LONGEST {
-        explanation.push('…');
-    }
-    Some(explanation)
+    (!detail.is_empty() && (needed || detail.ends_with(['.', '!']))).then_some(detail)
 }
 /// A printer's status line: progress and time left only when the companion reports them.
 fn printer_status_line(p: &Value) -> String {
@@ -699,7 +701,8 @@ fn check_lines(report: &Value) -> Vec<String> {
             let state = status["state"]
                 .as_str()
                 .or_else(|| status.as_str())
-                .map(short)
+                .map(service_text)
+                .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| "no status".into());
             let ms = |n: Option<u64>| n.map(|n| format!("{n} ms")).unwrap_or_else(|| "?".into());
             let mut line = format!(
@@ -1533,9 +1536,13 @@ mod tests {
             explain("error", "Door\u{1b} open").as_deref(),
             Some("Door open")
         );
-        let long = explain("attention", &"x".repeat(301)).unwrap();
-        assert_eq!(long.chars().count(), 301);
-        assert!(long.ends_with('…'));
+        let long = explain("attention", &"😀".repeat(901)).unwrap();
+        assert_eq!(long.chars().count(), 901);
+        assert!(long.ends_with('…') && long.len() <= 4096);
+        assert_eq!(
+            explain("paused", "First line.\nRepair the saved data!").as_deref(),
+            Some("First line.\nRepair the saved data!")
+        );
         assert_eq!(printer_explanation(&json!({"state": "attention"})), None);
     }
 
@@ -1599,6 +1606,15 @@ mod tests {
                 "Estimate present: no",
             ]
         );
+    }
+
+    #[test]
+    fn check_report_keeps_service_guidance() {
+        let guidance = "Cannot read saved state. Repair the service data before trying again.";
+        for status in [json!(guidance), json!({"state": guidance})] {
+            let lines = check_lines(&json!({"reads": [{"step": 1, "status": status}]}));
+            assert!(lines.first().unwrap().contains(guidance));
+        }
     }
 
     #[test]

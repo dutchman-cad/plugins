@@ -239,6 +239,8 @@ class PrintSmoke(unittest.TestCase):
                 elif action == "stop":
                     case.state = "idle"
                     case.job_state = "cancelled"
+                    case.live_job_id = None
+                    case.live_job_name = None
                     return self.reply(200, {"id": "bench", "name": "Workbench", "model": "Fake", "state": "idle",
                                             "needs_clearing": True, "echo": values[0],
                                             **({"controls": case.controls} if case.controls is not None else {})})
@@ -604,6 +606,15 @@ class PrintSmoke(unittest.TestCase):
                 self.requests.clear()
                 self.check_only_stop_works()
 
+    def test_service_explanation_is_printed_in_every_state(self):
+        self.controls = []
+        self.detail = "Saved data needs repair. " + "Read the instructions. " * 16 + "Repair it now!"
+        for state in ("idle", "printing", "paused", "offline", "attention", "error", "busy"):
+            with self.subTest(state=state):
+                self.state = state
+                run = self.run_host("panel", "print", input="quit\n")
+                self.assertIn(self.detail + "\n", run.stdout)
+
     def check_only_stop_works(self):
         # Both a read and a preparation fail before Stop is pressed.
         # The fake refuses every route except the list and Stop flow.
@@ -632,6 +643,9 @@ class PrintSmoke(unittest.TestCase):
         self.assertFalse(any(r[2].endswith(("/start", "/pause", "/resume"))
                              for r in self.requests))
         self.assertEqual(self.state, "idle")
+        self.assertEqual(self.job_state, "cancelled")
+        self.assertIsNone(self.live_job_id)
+        self.assertIn(self.detail, panels[-1])
 
     def test_repetier_controls_hide_pause_resume_and_stop(self):
         self.controls = ["start", "cancel", "clear"]
