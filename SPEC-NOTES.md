@@ -204,7 +204,10 @@ Each entry records the section, question, and this reference host's choice.
     explains checks after Stop, Cancel of a started job, or a service restart.
     Missing or empty reasons preserve the existing wording for older services;
     Stop availability is unchanged. No machine
-    action is retried automatically.
+    action is retried automatically. A 409 saying "The service restarted. Ask
+    for a new confirmation." is shown unchanged and invalidates cached reviews,
+    rather than recording a dispatched command. The next click asks for fresh
+    approval; Stop remains available with a fresh review too.
 22. **Build dependencies — cadmpeg revision.**
     Importer dependencies use fb1cd0a, matching the sibling Dutchman core. Mixed
     revisions produce incompatible CADIR and report types. The geometry-only
