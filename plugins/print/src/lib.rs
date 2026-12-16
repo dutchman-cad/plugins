@@ -286,7 +286,21 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
     }
+    if service_restarted(status, &value) {
+        // No command was dispatched. Every cached review belongs to the old
+        // service, including Stop's; rendering obtains fresh reviews.
+        for action in [
+            "print", "cancel", "pause", "resume", "clear", "stop", "dispatch",
+        ] {
+            save(&format!("challenge_{action}"), &Value::Null)?;
+        }
+        return Err(invalid(SERVICE_RESTARTED));
+    }
     checked(status, value)
+}
+const SERVICE_RESTARTED: &str = "The service restarted. Ask for a new confirmation.";
+fn service_restarted(status: u16, value: &Value) -> bool {
+    status == 409 && value.get("error").and_then(Value::as_str) == Some(SERVICE_RESTARTED)
 }
 fn execute(entry: &str, params: &Value) -> Result<Value, E> {
     if entry == "review" {
@@ -1331,7 +1345,7 @@ mod tests {
                 serde_json::from_slice::<Value>(&req.body).unwrap(),
                 json!({"confirmation": "token"})
             );
-            REPLIES.with(|v| v.borrow_mut().pop_front().expect("unexpected API request"))
+            REPLIES.with(|v| v.borrow_mut().pop_front().unwrap())
         }
     }
     fn failed_command(reply: Result<net::Response, E>, expected: &str) {
@@ -1379,6 +1393,44 @@ mod tests {
         );
         let job = json!({"id": "ready"});
         assert_eq!(checked_upload(201, job.clone()).unwrap(), job);
+    }
+
+    #[test]
+    fn restart_discards_old_reviews_and_preserves_the_retry_message() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        save("challenge_stop", &json!({"id": "old-stop"})).unwrap();
+        save("challenge_pause", &json!({"id": "token", "summary": "Pause bench", "printer": "bench", "expires_at": now() + 600})).unwrap();
+        REPLIES.with(|v| {
+            v.borrow_mut().push_back(reply(
+                409,
+                &serde_json::to_vec(&json!({"error": SERVICE_RESTARTED})).unwrap(),
+            ))
+        });
+        let error = machine(
+            "/api/v1/printers/bench/pause",
+            "pause",
+            &json!({"printer": "bench", "confirmation": "token", "summary": "Pause bench"}),
+        )
+        .unwrap_err();
+        assert!(matches!(error, E::Invalid(ref text) if text == SERVICE_RESTARTED));
+        assert!(load("challenge_stop").is_null());
+        assert!(load("challenge_pause").is_null());
+        assert_eq!(load("review_pending")["entry"], "pause");
+        REPLIES.with(|v| assert!(v.borrow().is_empty()));
+    }
+
+    #[test]
+    fn restart_detection_requires_the_specific_conflict_response() {
+        assert!(!service_restarted(
+            500,
+            &json!({"error": SERVICE_RESTARTED})
+        ));
+        assert!(!service_restarted(
+            409,
+            &json!({"error": "Bed needs inspection."})
+        ));
+        assert!(!service_restarted(409, &Value::Null));
     }
 
     #[test]

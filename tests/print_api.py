@@ -45,6 +45,7 @@ class PrintSmoke(unittest.TestCase):
         self.detail = None
         self.progress = 0.25
         self.change_on_start = False
+        self.restart_on_action = None
         self.challenge_seconds = 60
         self.state = "idle"
         self.needs_clearing = True
@@ -211,6 +212,11 @@ class PrintSmoke(unittest.TestCase):
                 challenge_id = data.get("confirmation") or parse_qs(urlsplit(self.path).query).get("confirmation", [None])[0]
                 if len(values) != 1 or not re.fullmatch("[0-9a-f]{64}", values[0]) or not isinstance(challenge_id, str) or not challenge_id:
                     return self.reply(403, {"error": "Confirmation required."})
+                if case.restart_on_action == action:
+                    case.restart_on_action = None
+                    for old in case.challenges.values():
+                        old["used"] = True
+                    return self.reply(409, {"error": "The service restarted. Ask for a new confirmation."})
                 challenge = case.challenges.get(challenge_id)
                 if values[0] in case.tokens or not challenge or challenge["used"] or challenge["expires_at"] <= time.time():
                     return self.reply(409, {"error": "Invalid, expired or consumed confirmation; confirm again."})
@@ -500,6 +506,24 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(json.loads(reviews[-1][4])["printer"], "bench")
         sent = json.loads(starts[0][4])["confirmation"]
         self.assertIn(self.challenges[sent]["summary"], run.stdout)
+
+    def test_panel_restart_allows_one_click_retry_and_keeps_stop_available(self):
+        self.state = "printing"
+        self.needs_clearing = False
+        self.restart_on_action = "pause"
+        run = self.run_host("panel", "print", confirm=True,
+                            input='{"id":"pause"}\n{"id":"pause"}\n{"id":"stop"}\nquit\n')
+        self.assertIn("The service restarted. Ask for a new confirmation.", run.stdout)
+        pauses = [r for r in self.requests if r[2].endswith("/pause")]
+        stops = [r for r in self.requests if r[2].endswith("/stop")]
+        self.assertEqual(len(pauses), 2)
+        self.assertEqual(len(stops), 1)
+        self.assertNotEqual(json.loads(pauses[0][4])["confirmation"],
+                            json.loads(pauses[1][4])["confirmation"])
+        self.assertNotEqual(pauses[0][3]["plugin-confirmation"],
+                            pauses[1][3]["plugin-confirmation"])
+        self.assertEqual(self.state, "idle")
+        self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
 
     def test_panel_refreshes_expired_challenges(self):
         self.challenge_seconds = 2
