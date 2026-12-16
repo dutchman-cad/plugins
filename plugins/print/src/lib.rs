@@ -600,6 +600,24 @@ fn printer_name(fleet: &[Value], id: &str) -> String {
         .unwrap_or(id)
         .into()
 }
+/// Keep service guidance within the host's 4096-byte panel text limit. The terminal
+/// renderer escapes controls and preserves line breaks.
+fn service_text(detail: &str) -> String {
+    detail.chars().take(1024).collect()
+}
+/// Raw state codes add nothing to the status line; keep human explanations.
+fn printer_explanation(p: &Value) -> Option<String> {
+    let detail = p["detail"].as_str()?.trim();
+    let needed = matches!(
+        p["state"].as_str(),
+        Some("attention" | "busy" | "error" | "offline")
+    );
+    let raw_state = detail.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+    if detail.is_empty() || (!needed && raw_state) {
+        return None;
+    }
+    Some(service_text(detail))
+}
 /// A printer's status line: progress and time left only when the companion reports them.
 fn printer_status_line(p: &Value) -> String {
     let mut line = format!(
@@ -675,7 +693,7 @@ fn check_lines(report: &Value) -> Vec<String> {
             let state = status["state"]
                 .as_str()
                 .or_else(|| status.as_str())
-                .map(short)
+                .map(service_text)
                 .unwrap_or_else(|| "no status".into());
             let ms = |n: Option<u64>| n.map(|n| format!("{n} ms")).unwrap_or_else(|| "?".into());
             let mut line = format!(
@@ -687,7 +705,7 @@ fn check_lines(report: &Value) -> Vec<String> {
             if read["within_budget"] == false {
                 line.push_str(" — over budget");
             }
-            line
+            service_text(&line)
         })
         .collect();
     if reads.len() > CHECK_READS {
@@ -1221,11 +1239,8 @@ impl panel::Guest for Print {
         }
         for p in fleet.iter().take(100) {
             items.push(text(printer_status_line(p)));
-            // Say why a printer needs a person or cannot take a job right now.
-            if let (Some("attention" | "busy" | "error"), Some(detail)) =
-                (p["state"].as_str(), p["detail"].as_str())
-            {
-                items.push(text(short(detail)));
+            if let Some(explanation) = printer_explanation(p) {
+                items.push(text(explanation));
             }
         }
         render_farm(&mut items, &job, &selected, &fleet);
@@ -1489,6 +1504,44 @@ mod tests {
     }
 
     #[test]
+    fn explanations_are_whole_sentences_in_every_state() {
+        let explain = |state: &str, detail: &str| {
+            printer_explanation(&json!({"state": state, "detail": detail}))
+        };
+        let unreadable = "Cannot read simulated jobs. Remove the simulation state file to reset it. Until then only Stop works.";
+        for state in ["idle", "printing", "paused", "offline", "attention"] {
+            assert_eq!(explain(state, unreadable).as_deref(), Some(unreadable));
+        }
+        assert_eq!(
+            explain("offline", "No answer").as_deref(),
+            Some("No answer")
+        );
+        for (state, raw) in [
+            ("printing", "PRINTING"),
+            ("idle", "FINISH"),
+            ("attention", " "),
+        ] {
+            assert_eq!(explain(state, raw), None);
+        }
+        assert_eq!(
+            explain("error", "Door\u{1b} open").as_deref(),
+            Some("Door\u{1b} open")
+        );
+        let long = explain("attention", &"x".repeat(301)).unwrap();
+        assert_eq!(long, "x".repeat(301));
+        assert_eq!(service_text(&"😀".repeat(1025)).len(), 4096);
+        assert_eq!(
+            explain("idle", "Repair the saved data!").as_deref(),
+            Some("Repair the saved data!")
+        );
+        assert_eq!(
+            explain("paused", "First line\nSecond line").as_deref(),
+            Some("First line\nSecond line")
+        );
+        assert_eq!(printer_explanation(&json!({"state": "attention"})), None);
+    }
+
+    #[test]
     fn names_status_and_history_lines() {
         let fleet = vec![json!({"id": "shelf", "name": "Shelf A1"})];
         assert_eq!(printer_name(&fleet, "shelf"), "Shelf A1");
@@ -1548,6 +1601,15 @@ mod tests {
                 "Estimate present: no",
             ]
         );
+    }
+
+    #[test]
+    fn check_report_keeps_service_guidance() {
+        let guidance = "Cannot read saved state. Repair the service data before trying again.";
+        for status in [json!(guidance), json!({"state": guidance})] {
+            let lines = check_lines(&json!({"reads": [{"step": 1, "status": status}]}));
+            assert!(lines.first().unwrap().contains(guidance));
+        }
     }
 
     #[test]
