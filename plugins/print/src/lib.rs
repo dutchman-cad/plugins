@@ -2,12 +2,12 @@
 wit_bindgen::generate!({ path: "../../wit", world: "panel-plugin" });
 use exports::solidcraft::plugin::{command, panel};
 use serde_json::{Value, json};
-use solidcraft::plugin::{host, types::PluginError as E};
+use solidcraft::plugin::types::PluginError as E;
 #[cfg(not(test))]
-use solidcraft::plugin::{net, store};
+use solidcraft::plugin::{host, net, store};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
-use tests::{net, store};
+use tests::{host, net, store};
 struct Print;
 fn invalid(s: impl ToString) -> E {
     E::Invalid(s.to_string())
@@ -1242,14 +1242,25 @@ mod component_exports {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
     use std::cell::RefCell;
     thread_local! {
+        static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
+        static REQUESTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
-        static REPLIES: RefCell<std::collections::VecDeque<Result<solidcraft::plugin::net::Response, E>>> = RefCell::default();
+        static REPLIES: RefCell<std::collections::VecDeque<Result<solidcraft::plugin::net::Response, E>>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    }
+    pub mod host {
+        use super::*;
+        pub fn schedule_refresh(_: u32) -> Result<(), E> {
+            Ok(())
+        }
+        pub fn request_execute(_: &str, _: &str) -> Result<(), E> {
+            panic!("rendering or a fresh review must not execute a command")
+        }
     }
     pub mod store {
         use super::*;
@@ -1267,13 +1278,38 @@ mod tests {
             MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
         };
         pub fn fetch(req: &Request) -> Result<Response, E> {
+            if PANEL_MOCK.with(|v| *v.borrow()) {
+                REQUESTS.with(|v| v.borrow_mut().push(req.url.clone()));
+                if let Some(reply) = REPLIES.with(|v| v.borrow_mut().pop_front()) {
+                    return reply;
+                }
+                let path = req.url.strip_prefix("local:dutchman-print").unwrap();
+                let value = match path {
+                    "/api/v1/confirmations" | "/api/v1/queue/entry/confirmations" => {
+                        assert!(matches!(req.method, Method::Post));
+                        let body: Value = serde_json::from_slice(&req.body).unwrap();
+                        json!({"id": "fresh", "summary": "Fresh review", "observed": {},
+                            "expires_at": now() + 600, "printer": "bench",
+                            "action": body["action"].as_str().unwrap_or("start"),
+                            "job": if path.contains("/queue/") { json!("job") } else { body["job"].clone() }})
+                    }
+                    "/api/v1/queue"
+                    | "/api/v1/queue/proposals"
+                    | "/api/v1/history?printer=bench&limit=5" => {
+                        assert!(matches!(req.method, Method::Get));
+                        json!([])
+                    }
+                    _ => panic!("unexpected physical command or read: {path}"),
+                };
+                return reply(200, value.to_string().as_bytes());
+            }
             assert_eq!(req.url, "local:dutchman-print/api/v1/printers/bench/pause");
             assert!(matches!(req.method, Method::Post));
             assert_eq!(
                 serde_json::from_slice::<Value>(&req.body).unwrap(),
                 json!({"confirmation": "token"})
             );
-            REPLIES.with(|v| v.borrow_mut().pop_front().expect("unexpected API request"))
+            REPLIES.with(|v| v.borrow_mut().pop_front().unwrap())
         }
     }
     fn failed_command(reply: Result<net::Response, E>, expected: &str) {
@@ -1384,6 +1420,114 @@ mod tests {
         }
     }
 
+    fn stop_after_failure(entry: &str) {
+        use panel::Guest;
+        for failure in ["409", "503", "timeout", "malformed"] {
+            for state in ["printing", "paused"] {
+                VALUES.with(|v| v.borrow_mut().clear());
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                REPLIES.with(|v| v.borrow_mut().clear());
+                PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+                save("printer", &json!("bench")).unwrap();
+                save(
+                    "printers",
+                    &json!([{"id": "bench", "name": "Bench", "state": state, "job_id": "job"}]),
+                )
+                .unwrap();
+                save(
+                    "job",
+                    &json!({"id": "job", "printer": "bench", "state": "ready"}),
+                )
+                .unwrap();
+                let mut params =
+                    json!({"printer": "bench", "confirmation": "old", "summary": "Old review"});
+                if matches!(entry, "print" | "cancel" | "dispatch") {
+                    params["job"] = json!("job");
+                }
+                if entry == "dispatch" {
+                    params["queue"] = json!("entry");
+                }
+                let mut challenge = params.clone();
+                challenge["id"] = json!("old");
+                challenge["expires_at"] = json!(now() + 600);
+                save(&challenge_key(entry, &params), &challenge).unwrap();
+                let failed = match failure {
+                    "409" => reply(409, br#"{"error":"Review again."}"#),
+                    "503" => reply(503, br#"{"error":"Service unavailable."}"#),
+                    "timeout" => Err(E::Failed("Request timed out. Check the service.".into())),
+                    _ => reply(200, b"{"),
+                };
+                REPLIES.with(|v| v.borrow_mut().push_back(failed));
+                assert!(
+                    <Print as command::Guest>::execute(entry.into(), params.to_string()).is_err()
+                );
+                assert!(
+                    load(&challenge_key(entry, &params)).is_null(),
+                    "{entry}/{failure}/{state}"
+                );
+                REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+                // An old approval can never replay the physical action.
+                assert!(execute(entry, &params).is_err());
+                REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                let items = Print::render();
+                assert!(
+                    items.iter().any(|item| matches!(item,
+                    panel::Item::Button(b) if b.id == "stop" && b.enabled)),
+                    "{entry}/{failure}/{state}"
+                );
+                // The mock rejects every physical route during rendering.
+                // Clear the rendered review to model an expired or missing review on press.
+                save(&challenge_key(entry, &params), &Value::Null).unwrap();
+                REQUESTS.with(|v| v.borrow_mut().clear());
+                Print::handle(panel::Event::Action(panel::Action {
+                    id: if entry == "dispatch" {
+                        "dispatch:entry".into()
+                    } else {
+                        entry.into()
+                    },
+                    inputs: vec![],
+                    camera: None,
+                }))
+                .unwrap();
+                if entry == "dispatch" {
+                    // Dispatch refreshes its proposal on render; explicitly request that review.
+                    review(entry, &params).unwrap();
+                }
+                assert_eq!(load(&challenge_key(entry, &params))["id"], "fresh");
+                REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+                PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+            }
+        }
+    }
+    #[test]
+    fn start_failures_keep_stop_reachable() {
+        stop_after_failure("print");
+    }
+    #[test]
+    fn pause_failures_keep_stop_reachable() {
+        stop_after_failure("pause");
+    }
+    #[test]
+    fn resume_failures_keep_stop_reachable() {
+        stop_after_failure("resume");
+    }
+    #[test]
+    fn cancel_failures_keep_stop_reachable() {
+        stop_after_failure("cancel");
+    }
+    #[test]
+    fn stop_failures_keep_stop_reachable() {
+        stop_after_failure("stop");
+    }
+    #[test]
+    fn clear_failures_keep_stop_reachable() {
+        stop_after_failure("clear");
+    }
+    #[test]
+    fn dispatch_failures_keep_stop_reachable() {
+        stop_after_failure("dispatch");
+    }
     #[test]
     fn queue_review_binds_entry_printer_job_and_expiry() {
         let params = json!({"queue": "entry/one", "printer": "bench", "job": "bound-job"});
