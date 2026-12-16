@@ -538,11 +538,13 @@ class PrintSmoke(unittest.TestCase):
         for action in ("stop", "cancel"):
             for status in (409, 503, 504):
                 with self.subTest(action=action, status=status):
-                    self.state = "printing"
-                    self.job_state = "printing"
+                    # Cancel withdraws a prepared job that has not started; Stop ends a live one.
+                    live = action != "cancel"
+                    self.state = "printing" if live else "idle"
+                    self.job_state = "printing" if live else "ready"
                     self.needs_clearing = False
                     self.deadline_on_action = action
-                    self.live_job_id, self.live_job_name = "job/one", "Selection"
+                    self.live_job_id, self.live_job_name = ("job/one", "Selection") if live else (None, None)
                     self.deadline_status = status
                     self.requests.clear()
                     events = ('{"id":"slice"}\n' if action == "cancel" else '')
@@ -566,9 +568,10 @@ class PrintSmoke(unittest.TestCase):
             for status in (409, 503, 504):
                 with self.subTest(action=action, status=status):
                     self.deadline_sent = False
-                    self.state = "paused" if action == "resume" else "printing"
-                    self.live_job_id, self.live_job_name = "job/one", "Selection"
-                    self.job_state = "printing"
+                    live = action != "cancel"
+                    self.state = "paused" if action == "resume" else "printing" if live else "idle"
+                    self.live_job_id, self.live_job_name = ("job/one", "Selection") if live else (None, None)
+                    self.job_state = "printing" if live else "ready"
                     self.needs_clearing = False
                     self.deadline_on_action = action
                     self.deadline_status = status
