@@ -45,6 +45,8 @@ class PrintSmoke(unittest.TestCase):
         self.detail = None
         self.progress = 0.25
         self.change_on_start = False
+        self.deadline_on_action = None
+        self.deadline_status = 503
         self.restart_on_action = None
         self.challenge_seconds = 60
         self.state = "idle"
@@ -229,6 +231,9 @@ class PrintSmoke(unittest.TestCase):
                     return self.reply(409, {"error": "The printer changed since you confirmed; confirm again."})
                 challenge["used"] = True
                 case.tokens.add(values[0])
+                if case.deadline_on_action == action:
+                    case.deadline_on_action = None
+                    return self.reply(case.deadline_status, {"error": "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again."})
                 if queue_entry is not None:
                     queue_entry["attempted"] = True
                     if case.backend_failure:
@@ -524,6 +529,31 @@ class PrintSmoke(unittest.TestCase):
                             pauses[1][3]["plugin-confirmation"])
         self.assertEqual(self.state, "idle")
         self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
+
+    def test_panel_deadline_refusal_refreshes_and_reconfirms_stop_and_cancel(self):
+        for action in ("stop", "cancel"):
+            for status in (409, 503, 504):
+                with self.subTest(action=action, status=status):
+                    self.state = "printing"
+                    self.job_state = "printing"
+                    self.needs_clearing = False
+                    self.deadline_on_action = action
+                    self.deadline_status = status
+                    self.requests.clear()
+                    events = ('{"id":"slice"}\n' if action == "cancel" else '')
+                    events += json.dumps({"id": action}) + "\n"
+                    events += json.dumps({"id": action}) + "\nquit\n"
+                    run = self.run_host("panel", "print", confirm=True, input=events)
+                    self.assertIn("Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.", run.stdout)
+                    commands = [r for r in self.requests if r[2].endswith("/" + action)]
+                    self.assertEqual(len(commands), 2)
+                    self.assertNotEqual(json.loads(commands[0][4])["confirmation"],
+                                        json.loads(commands[1][4])["confirmation"])
+                    first = self.requests.index(commands[0])
+                    second = self.requests.index(commands[1])
+                    self.assertTrue(any(r[2] == "/api/v1/printers"
+                                        for r in self.requests[first + 1:second]))
+                    self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
 
     def test_panel_refreshes_expired_challenges(self):
         self.challenge_seconds = 2
