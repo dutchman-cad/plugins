@@ -1158,9 +1158,7 @@ visible to the token; a 403 or 429 with rate-limit headers says when to try agai
 Another use (#4980): a printing plugin talks to a companion service the user installs, which runs an
 external slicer and talks to printers. It declares a local service with `mesh: true` and sends the
 selected bodies as a host-made 3MF request body (6.5a). A toolbar widget shows status and progress,
-with scheduled refresh while visible. The Print section warns when the selected printer reports
-`last_save_failed_at`: the service could not save its state, so check its data folder's free space
-and write access. Services without this optional field show no warning. Starting or stopping a printer is
+with scheduled refresh while visible. Starting or stopping a printer is
 a `physical` action with a host-drawn confirmation naming the machine and action.
 
 ## 9a. Importer plugins (`importer-plugin`, unstable)
