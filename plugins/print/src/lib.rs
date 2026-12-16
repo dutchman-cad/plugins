@@ -92,7 +92,7 @@ fn decode_response(status: u16, body: &[u8]) -> Result<(u16, Value), E> {
             Err(_) if !(200..300).contains(&status) => Value::Null,
             Err(_) => {
                 return Err(invalid(
-                    "Print service returned malformed JSON. Check the service before trying again.",
+                    "Print service sent an unreadable reply. Check the service before trying again.",
                 ));
             }
         }
@@ -103,19 +103,15 @@ fn checked(status: u16, value: Value) -> Result<Value, E> {
     if !(200..300).contains(&status) {
         let fallback = match status {
             401 | 403 => {
-                "Print service denied access. Check your authorization before trying again."
+                "Print service denied access. Check your access settings before trying again."
             }
             404 => {
                 "Print service could not find the requested item. Refresh its status before trying again."
             }
-            409 | 422 => {
-                "Print service refused the command. Refresh its status and request a new review."
-            }
+            409 | 422 => "Print service refused the command. Request a new review.",
             408 | 504 => "Print service request timed out. Check its status before trying again.",
             503 => "Print service is unavailable. Check the service before trying again.",
-            500..=599 => {
-                "Print service encountered a server error. Check the service before trying again."
-            }
+            500..=599 => "Print service failed. Check the service before trying again.",
             _ => "Print service request failed. Check its status before trying again.",
         };
         return Err(E::Failed(
@@ -137,7 +133,7 @@ fn checked(status: u16, value: Value) -> Result<Value, E> {
 fn checked_upload(status: u16, value: Value) -> Result<Value, E> {
     let guidance = match status {
         413 => {
-            "The upload or a job field is too large. Reduce the upload size or shorten the job fields before trying again."
+            "The upload or job details are too large. Prepare a smaller job before trying again."
         }
         500..=599 => {
             "The service could not process the upload. Check the service before trying again."
@@ -157,7 +153,9 @@ fn checked_upload(status: u16, value: Value) -> Result<Value, E> {
 fn printers() -> Result<Value, E> {
     let value = api("/api/v1/printers", false, false)?;
     if !value.is_array() {
-        return Err(invalid("Invalid printer list"));
+        return Err(invalid(
+            "Print service sent an unreadable printer list. Refresh the panel.",
+        ));
     }
     save("printers", &value)?;
     let selected = load("printer");
@@ -180,7 +178,7 @@ fn selected(params: &Value) -> Result<String, E> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| invalid("Choose a printer."))
+        .ok_or_else(|| invalid("No printer is selected. Choose a printer."))
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -197,7 +195,7 @@ fn queue_id(params: &Value) -> Result<&str, E> {
     params["queue"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid("Choose a queue entry."))
+        .ok_or_else(|| invalid("No queued job is selected. Choose a queued job."))
 }
 fn review(entry: &str, params: &Value) -> Result<Value, E> {
     if ![
@@ -205,7 +203,9 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
     ]
     .contains(&entry)
     {
-        return Err(invalid("Unknown confirmation action"));
+        return Err(invalid(
+            "This action is not supported yet. Choose a different action.",
+        ));
     }
     let printer = selected(params)?;
     if load("printers").is_null() {
@@ -216,7 +216,9 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
         .as_array()
         .and_then(|a| a.iter().find(|p| p["id"] == printer));
     if !supports(current.unwrap_or(&Value::Null), entry) {
-        return Err(invalid("Printer does not support this action."));
+        return Err(invalid(
+            "This printer does not support this action yet. Choose a different action.",
+        ));
     }
     let mut request = json!({"action": if matches!(entry, "print" | "dispatch") { "start" } else { entry }, "printer": printer});
     if ["print", "cancel"].contains(&entry) {
@@ -252,7 +254,9 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
             challenge["job"] != request["job"]
         })
     {
-        return Err(invalid("Invalid confirmation challenge"));
+        return Err(invalid(
+            "Print service sent an unusable review. Request a new review.",
+        ));
     }
     if entry == "dispatch" {
         challenge["queue"] = params["queue"].clone();
@@ -264,20 +268,26 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     let id = params["confirmation"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid("Request a fresh confirmation challenge first."))?;
+        .ok_or_else(|| {
+            invalid("There is no current review for this action. Request a new review.")
+        })?;
     if params["summary"]
         .as_str()
         .filter(|s| !s.is_empty())
         .is_none()
     {
-        return Err(invalid("Confirmation summary is required."));
+        return Err(invalid(
+            "The review summary is missing. Request a new review.",
+        ));
     }
     let reviewed = load(&challenge_key(entry, params));
     if reviewed["id"] != params["confirmation"]
         || reviewed["summary"] != params["summary"]
         || !challenge_matches(&reviewed, params)
     {
-        return Err(invalid("Request a fresh confirmation challenge first."));
+        return Err(invalid(
+            "There is no current review for this action. Request a new review.",
+        ));
     }
     save(&challenge_key(entry, params), &Value::Null)?;
     save("review_pending", &Value::Null)?;
@@ -317,7 +327,9 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
                 .cloned()
                 .unwrap_or_else(|| load("job")["id"].clone());
             if job.as_str().filter(|s| !s.is_empty()).is_none() {
-                return Err(invalid("Prepare a job first."));
+                return Err(invalid(
+                    "No prepared job is selected. Slice the selection first.",
+                ));
             }
             return api_body(
                 "/api/v1/queue",
@@ -357,7 +369,9 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| invalid("Physical action requires a printer parameter."))?
+            .ok_or_else(|| {
+                invalid("This action has no printer selected. Choose a printer for this action.")
+            })?
     };
     save("printer", &json!(printer))?;
     let p = encode(&printer);
@@ -387,14 +401,15 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
         }
         "print" | "cancel" => {
             let job = load("job");
-            let id = params
-                .get("job")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("Prepare a job first."))?;
+            let id = params.get("job").and_then(Value::as_str).ok_or_else(|| {
+                invalid("No prepared job is selected. Slice the selection first.")
+            })?;
             if entry == "print"
                 && (job["printer"].as_str() != Some(&printer) || job["id"].as_str() != Some(id))
             {
-                return Err(invalid("Prepare a job for the selected printer."));
+                return Err(invalid(
+                    "The prepared job does not match this printer. Slice the selection for this printer.",
+                ));
             }
             let action = if entry == "print" { "start" } else { "cancel" };
             let result = machine(
@@ -410,7 +425,9 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
             save("check", &Value::Null)?;
             let report = api(&format!("/api/v1/printers/{p}/check"), false, false)?;
             if !report["reads"].is_array() {
-                return Err(invalid("Invalid printer check report"));
+                return Err(invalid(
+                    "Print service sent an unreadable printer check. Check the service before trying again.",
+                ));
             }
             save("check", &json!({"printer": printer, "report": report}))?;
             Ok(report)
@@ -418,7 +435,9 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
         "pause" | "resume" | "clear" | "stop" => {
             machine(&format!("/api/v1/printers/{p}/{entry}"), entry, params)
         }
-        _ => Err(invalid("Unknown print entry")),
+        _ => Err(invalid(
+            "This action is not supported yet. Choose a different action.",
+        )),
     }
 }
 fn message(error: E) -> String {
@@ -833,14 +852,18 @@ fn render_overview(items: &mut Vec<panel::Item>, fleet: &[Value], selected: &Val
     let entries = queue.as_ref().ok().and_then(Value::as_array);
     let proposals = proposed.as_ref().ok().and_then(Value::as_array);
     if entries.is_none() || proposals.is_none() {
-        items.push(text("Queue information is unavailable.".into()));
+        items.push(text(
+            "Queue information is unavailable. Refresh the panel.".into(),
+        ));
     }
     items.push(text(farm_summary(
         &farm_counts(fleet),
         entries.map(Vec::len),
     )));
     if fleet.is_empty() {
-        items.push(text("No printers.".into()));
+        items.push(text(
+            "No printers are available. Check the service settings.".into(),
+        ));
         return;
     }
     let page = load("farm_page").as_u64().unwrap_or(0) as usize;
@@ -909,10 +932,10 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
         let proposals = api("/api/v1/queue/proposals", false, false)?;
         let entries = queue
             .as_array()
-            .ok_or_else(|| invalid("Invalid queue list"))?;
-        let proposals = proposals
-            .as_array()
-            .ok_or_else(|| invalid("Invalid queue proposals"))?;
+            .ok_or_else(|| invalid("Print service sent an unreadable queue. Refresh the panel."))?;
+        let proposals = proposals.as_array().ok_or_else(|| {
+            invalid("Print service sent unreadable printer suggestions. Refresh the panel.")
+        })?;
         if entries.is_empty() {
             items.push(text("Queue is empty.".into()));
         }
@@ -921,9 +944,9 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
         let page = page.min(entries.len().saturating_sub(1) / 20);
         save("queue_page", &json!(page))?;
         for (position, entry) in entries.iter().enumerate().skip(page * 20).take(20) {
-            let id = entry["id"]
-                .as_str()
-                .ok_or_else(|| invalid("Invalid queue entry"))?;
+            let id = entry["id"].as_str().ok_or_else(|| {
+                invalid("Print service sent an unreadable queued job. Refresh the panel.")
+            })?;
             let source = entry["job"].as_str().unwrap_or("");
             let original = api(&format!("/api/v1/jobs/{}", encode(source)), false, false);
             let name = original
@@ -959,7 +982,7 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
                 items.push(text(reason.chars().take(1024).collect()));
             }
             if entry["attempted"] == true || entry["reason"].is_string() {
-                items.push(text("Failed or attempted dispatch keeps its printer reserved until removed. Check the tracked job and printer before removing.".into()));
+                items.push(text("This queued job still reserves its printer after a start attempt. Check the job and printer before removing it.".into()));
             }
             items.push(button(&format!("remove:{id}"), "Remove from queue", true));
             items.push(button(&format!("up:{id}"), "Move up", position > 0));
@@ -1014,7 +1037,9 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
                         items.push(text(history_line(record)));
                     }
                 } else {
-                    items.push(text("Invalid print history".into()));
+                    items.push(text(
+                        "Print service sent unreadable print history. Refresh the panel.".into(),
+                    ));
                 }
             }
             Err(error) => items.push(text(message(error))),
@@ -1061,7 +1086,9 @@ impl panel::Guest for Print {
                     if known {
                         save("printer", &json!(id))
                     } else {
-                        Err(invalid("Printer no longer exists."))
+                        Err(invalid(
+                            "This printer is no longer available. Choose another printer.",
+                        ))
                     }
                 } else if action.id == "queue-prev" || action.id == "queue-next" {
                     let page = load("queue_page").as_u64().unwrap_or(0);
@@ -1097,7 +1124,9 @@ impl panel::Guest for Print {
                     let position = queue
                         .as_array()
                         .and_then(|a| a.iter().position(|e| e["id"] == id))
-                        .ok_or_else(|| invalid("Queue entry no longer exists."))?;
+                        .ok_or_else(|| {
+                            invalid("This job is no longer in the queue. Refresh the panel.")
+                        })?;
                     execute(
                         "queue-move",
                         &json!({"queue": id, "position": position.saturating_sub(1)}),
@@ -1114,7 +1143,9 @@ impl panel::Guest for Print {
                         .as_array()
                         .and_then(|a| a.iter().find(|p| p["id"] == selected));
                     if !supports(current.unwrap_or(&Value::Null), &action.id) {
-                        return Err(invalid("Printer does not support this action."));
+                        return Err(invalid(
+                            "This printer does not support this action yet. Choose a different action.",
+                        ));
                     }
                     let params = action_params(&action.id);
                     let challenge = load(&format!("challenge_{}", action.id));
@@ -1275,7 +1306,10 @@ impl panel::Guest for Print {
         );
         if let Some(p) = current {
             if p["controls"].as_array().is_some_and(Vec::is_empty) {
-                items.push(text("This printer is monitoring only.".into()));
+                items.push(text(
+                    "This printer only reports its status. Use its own controls to operate it."
+                        .into(),
+                ));
             }
             reviewed_button(&mut items, "pause", "Pause", p["state"] == "printing");
             reviewed_button(&mut items, "resume", "Resume", p["state"] == "paused");
@@ -1348,6 +1382,76 @@ mod tests {
             REPLIES.with(|v| v.borrow_mut().pop_front().unwrap())
         }
     }
+    #[test]
+    fn missing_inputs_explain_the_problem_and_next_step_without_requests() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        assert_eq!(
+            message(selected(&json!({})).unwrap_err()),
+            "No printer is selected. Choose a printer."
+        );
+        assert_eq!(
+            message(queue_id(&json!({})).unwrap_err()),
+            "No queued job is selected. Choose a queued job."
+        );
+        assert_eq!(
+            message(review("unknown", &json!({})).unwrap_err()),
+            "This action is not supported yet. Choose a different action."
+        );
+        save("printers", &json!([{"id": "bench", "controls": []}])).unwrap();
+        assert_eq!(
+            message(review("pause", &json!({"printer": "bench"})).unwrap_err()),
+            "This printer does not support this action yet. Choose a different action."
+        );
+        assert_eq!(
+            message(execute("queue-add", &json!({})).unwrap_err()),
+            "No prepared job is selected. Slice the selection first."
+        );
+        assert_eq!(
+            message(execute("print", &json!({})).unwrap_err()),
+            "This action has no printer selected. Choose a printer for this action."
+        );
+        assert_eq!(
+            message(execute("print", &json!({"printer": "bench", "job": "other"})).unwrap_err()),
+            "The prepared job does not match this printer. Slice the selection for this printer."
+        );
+        assert_eq!(
+            message(execute("unknown", &json!({"printer": "bench"})).unwrap_err()),
+            "This action is not supported yet. Choose a different action."
+        );
+        REPLIES.with(|v| assert!(v.borrow().is_empty()));
+    }
+
+    #[test]
+    fn missing_or_changed_review_explains_how_to_review_again() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        for params in [
+            json!({}),
+            json!({"confirmation": "old", "summary": "Old review"}),
+        ] {
+            assert_eq!(
+                message(machine("/unused", "pause", &params).unwrap_err()),
+                "There is no current review for this action. Request a new review."
+            );
+        }
+        assert_eq!(
+            message(machine("/unused", "pause", &json!({"confirmation": "token"})).unwrap_err()),
+            "The review summary is missing. Request a new review."
+        );
+        REPLIES.with(|v| assert!(v.borrow().is_empty()));
+    }
+
+    #[test]
+    fn unreadable_and_oversized_replies_explain_the_next_step() {
+        assert_eq!(
+            message(decode_response(200, b"{").unwrap_err()),
+            "Print service sent an unreadable reply. Check the service before trying again."
+        );
+        assert_eq!(
+            message(decode_response(200, &vec![b' '; MAX_RESPONSE + 1]).unwrap_err()),
+            "Print service response is too large. Check the service before trying again."
+        );
+    }
+
     fn failed_command(reply: Result<net::Response, E>, expected: &str) {
         VALUES.with(|v| v.borrow_mut().clear());
         REPLIES.with(|v| v.borrow_mut().push_back(reply));
@@ -1376,7 +1480,7 @@ mod tests {
             (
                 413,
                 "Job name is too large.",
-                "The upload or a job field is too large. Reduce the upload size or shorten the job fields before trying again.",
+                "The upload or job details are too large. Prepare a smaller job before trying again.",
             ),
         ] {
             let error = checked_upload(status, json!({"error": detail})).unwrap_err();
@@ -1482,7 +1586,7 @@ mod tests {
     fn api_malformed_json_uses_up_the_confirmation() {
         failed_command(
             reply(200, b"{"),
-            "Print service returned malformed JSON. Check the service before trying again.",
+            "Print service sent an unreadable reply. Check the service before trying again.",
         );
         failed_command(
             reply(503, b"<html>unavailable</html>"),
@@ -1505,7 +1609,7 @@ mod tests {
         for (status, expected) in [
             (
                 401,
-                "Print service denied access. Check your authorization before trying again.",
+                "Print service denied access. Check your access settings before trying again.",
             ),
             (
                 404,
@@ -1513,11 +1617,11 @@ mod tests {
             ),
             (
                 409,
-                "Print service refused the command. Refresh its status and request a new review.",
+                "Print service refused the command. Request a new review.",
             ),
             (
                 500,
-                "Print service encountered a server error. Check the service before trying again.",
+                "Print service failed. Check the service before trying again.",
             ),
         ] {
             failed_command(reply(status, br#"{"error":" "}"#), expected);

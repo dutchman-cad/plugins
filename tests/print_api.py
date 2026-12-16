@@ -301,7 +301,7 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(len(self.requests), count)
         self.act("clear")
         run = self.run_host("run", "print", "print", '{"printer":"bench","job":"job/one"}', confirm=True, ok=False)
-        self.assertIn("fresh confirmation challenge", run.stderr)
+        self.assertIn("There is no current review for this action. Request a new review.", run.stderr)
         self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
         run = self.act("print")
         self.assertIn('"echo":"[secret]"', run.stdout)
@@ -600,7 +600,7 @@ class PrintSmoke(unittest.TestCase):
                 self.state = state
                 run = self.run_host("panel", "print", input='{"id":"slice"}\nquit\n')
                 self.assertEqual(self.panel_buttons(run.stdout), {"slice": "true"})
-                self.assertEqual(run.stdout.count("This printer is monitoring only."), 2)
+                self.assertEqual(run.stdout.count("This printer only reports its status. Use its own controls to operate it."), 2)
         self.assertEqual(self.reviewed_actions(), [])
         self.run_host("run", "print", "review", '{"action":"clear","printer":"bench"}', ok=False)
         self.assertEqual(self.reviewed_actions(), [])
@@ -611,7 +611,7 @@ class PrintSmoke(unittest.TestCase):
         before, after = run.stdout.split("Print selected bodies")[1:]
         self.assertIn("clear", self.panel_buttons(before))
         self.assertEqual(self.panel_buttons(after), {"slice": "true"})
-        self.assertIn("This printer is monitoring only.", after)
+        self.assertIn("This printer only reports its status. Use its own controls to operate it.", after)
         self.assertEqual(self.reviewed_actions(), ["clear"])
         self.assertTrue(all(c["printer"] == "bench" for c in self.challenges.values()))
 
@@ -623,7 +623,7 @@ class PrintSmoke(unittest.TestCase):
                 run = self.run_host("panel", "print", input='{"id":"slice"}\nquit\n')
                 self.assertEqual(self.panel_buttons(run.stdout),
                                  {"slice": "true", "stop": "false" if state == "idle" else "true"})
-                self.assertNotIn("monitoring only", run.stdout)
+                self.assertNotIn("This printer only reports its status", run.stdout)
         self.assertTrue(self.reviewed_actions())
         self.assertEqual(set(self.reviewed_actions()), {"stop"})
 
@@ -640,7 +640,7 @@ class PrintSmoke(unittest.TestCase):
     def test_upload_errors_keep_service_diagnosis_and_stop_available(self):
         for status, detail, guidance in (
                 (500, "Cannot read upload: disk failure.", "Check the service before trying again."),
-                (413, "Job name is too large.", "shorten the job fields before trying again."),
+                (413, "Job name is too large.", "Prepare a smaller job before trying again."),
                 (400, "Choose a 3MF zip file.", "Choose a 3MF zip file.")):
             with self.subTest(status=status):
                 self.upload_error = status, detail
@@ -756,7 +756,7 @@ class PrintSmoke(unittest.TestCase):
                     "stop": "false" if state == "idle" else "true",
                     "cancel": "true" if state == "idle" else "false",
                     "clear": "true" if state == "idle" else "false"})
-                self.assertNotIn("monitoring only", run.stdout)
+                self.assertNotIn("This printer only reports its status", run.stdout)
         self.assertEqual(set(self.reviewed_actions()), {"pause", "resume", "stop", "cancel", "clear"})
         self.state = "idle"
         self.needs_clearing = False
@@ -923,13 +923,13 @@ class PrintSmoke(unittest.TestCase):
         self.extra_printers = [{"id": "ender", "name": "Ender", "state": "printing", "progress": 0.5, "job_name": "Bracket", "controls": []}]
         run = self.run_host("panel", "print", input='{"id":"select:ender"}\nquit\n')
         # After selecting, the monitoring-only printer is the selected one.
-        self.assertIn("This printer is monitoring only.", run.stdout.rsplit("Farm overview", 1)[1])
+        self.assertIn("This printer only reports its status. Use its own controls to operate it.", run.stdout.rsplit("Farm overview", 1)[1])
         self.assertIn('Selected: Ender (id=', run.stdout.rsplit("Farm overview", 1)[1])
         self.assertIn('Select Workbench (id=', run.stdout.rsplit("Farm overview", 1)[1])
         self.assertTrue(all(r[1] == "GET" for r in self.requests), self.requests)
         self.assertEqual(self.challenges, {})
         run = self.run_host("panel", "print", input='{"id":"select:nowhere"}\nquit\n')
-        self.assertIn("Printer no longer exists.", run.stdout)
+        self.assertIn("This printer is no longer available. Choose another printer.", run.stdout)
         self.assertTrue(all(r[1] == "GET" for r in self.requests))
 
     def test_overview_pages_long_printer_lists(self):

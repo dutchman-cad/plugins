@@ -1159,7 +1159,10 @@ Another use (#4980): a printing plugin talks to a companion service the user ins
 external slicer and talks to printers. It declares a local service with `mesh: true` and sends the
 selected bodies as a host-made 3MF request body (6.5a). A toolbar widget shows status and progress,
 with scheduled refresh while visible. Starting or stopping a printer is
-a `physical` action with a host-drawn confirmation naming the machine and action.
+a `physical` action with a host-drawn confirmation naming the machine and action. Panel messages
+explain what happened, then give one next step in plain words.
+Service explanations remain visible; a missing or stale review asks for a new review before
+the user tries the action again.
 
 ## 9a. Importer plugins (`importer-plugin`, unstable)
 
