@@ -641,6 +641,11 @@ fn service_text(text: &str) -> String {
     }
     kept
 }
+/// Optional explanation from newer services, using the same cleanup as other service text.
+fn bed_check_reason(p: &Value) -> Option<String> {
+    let reason = service_text(p["needs_clearing_reason"].as_str()?);
+    (!reason.is_empty()).then_some(reason)
+}
 /// Why a printer needs a person, cannot be reached or refuses most actions. While it idles or
 /// prints, the service also passes on raw states such as `PRINTING`, which say nothing new;
 /// its explanations are sentences.
@@ -1269,6 +1274,9 @@ impl panel::Guest for Print {
                 !busy(p) && job["state"] == "ready" && job["printer"] == selected,
             );
             if p["needs_clearing"] == true {
+                if let Some(reason) = bed_check_reason(p) {
+                    items.push(text(reason));
+                }
                 reviewed_button(&mut items, "clear", "Bed is clear", p["state"] == "idle");
             }
         }
@@ -1566,6 +1574,25 @@ mod tests {
             "2026-10-31T09:11:11+02:00"
         );
         assert_eq!(time_text("yesterday"), "yesterday");
+    }
+
+    #[test]
+    fn bed_check_reason_cleans_service_text_and_accepts_older_services() {
+        assert_eq!(
+            bed_check_reason(&json!({"needs_clearing_reason": "  Stopped.\u{1b}\nCheck the bed.  "})),
+            Some("Stopped.\nCheck the bed.".into())
+        );
+        for printer in [
+            json!({}),
+            json!({"needs_clearing_reason": null}),
+            json!({"needs_clearing_reason": 42}),
+            json!({"needs_clearing_reason": " \u{1b} "}),
+        ] {
+            assert_eq!(bed_check_reason(&printer), None);
+        }
+        let long = bed_check_reason(&json!({"needs_clearing_reason": "😀".repeat(901)})).unwrap();
+        assert_eq!(long.chars().count(), 901);
+        assert!(long.ends_with('…') && long.len() <= 4096);
     }
 
     #[test]

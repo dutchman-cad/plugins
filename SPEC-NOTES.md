@@ -198,7 +198,12 @@ Each entry records the section, question, and this reference host's choice.
     start and cancel also require a job. Panel clicks freeze these IDs before
     asking the host. Start also checks its prepared job matches that printer.
     Profile overrides are optional query fields. The companion owns bed clearance,
-    fresh telemetry, prepared-file integrity and token reuse checks. No machine
+    fresh telemetry, prepared-file integrity and token reuse checks. When a bed
+    check is required, the panel shows the optional needs_clearing_reason beside
+    the Bed is clear control, with the same cleanup as other service text. This
+    explains checks after Stop, Cancel of a started job, or a service restart.
+    Missing or empty reasons preserve the existing wording for older services;
+    Stop availability is unchanged. No machine
     action is retried automatically.
 22. **Build dependencies — cadmpeg revision.**
     Importer dependencies use fb1cd0a, matching the sibling Dutchman core. Mixed

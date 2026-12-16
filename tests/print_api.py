@@ -48,6 +48,7 @@ class PrintSmoke(unittest.TestCase):
         self.challenge_seconds = 60
         self.state = "idle"
         self.needs_clearing = True
+        self.needs_clearing_reason = None
         self.controls = ["start", "pause", "resume", "cancel", "stop", "clear"]
         self.error = None
         self.extra_printers = []
@@ -106,6 +107,8 @@ class PrintSmoke(unittest.TestCase):
                                              "seconds_left": 90, "needs_clearing": case.needs_clearing,
                                              "job_id": case.live_job_id, "job_name": case.live_job_name,
                                              "detail": case.detail,
+                                             **({"needs_clearing_reason": case.needs_clearing_reason}
+                                                if case.needs_clearing_reason is not None else {}),
                                              **({"controls": case.controls} if case.controls is not None else {})}] + case.extra_printers)
                 self.reply(404, {"error": "Job expired."})
 
@@ -633,6 +636,28 @@ class PrintSmoke(unittest.TestCase):
                 self.assertEqual(sum(r[2] == "/api/v1/printers/bench/stop"
                                      for r in self.requests), 1)
                 self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
+
+    def test_bed_check_reason_present_and_absent_preserves_controls(self):
+        for state in ("idle", "printing", "paused", "attention", "offline", "error", "busy"):
+            self.state = state
+            self.needs_clearing_reason = None
+            baseline = self.run_host("panel", "print", input="quit\n").stdout
+            for reason in ("Stopped. Check the bed.", "Cancelled. Check the bed.",
+                           "Service restarted. Check the bed."):
+                with self.subTest(state=state, reason=reason):
+                    self.needs_clearing_reason = "  " + reason + "\x1b  "
+                    output = self.run_host("panel", "print", input="quit\n").stdout
+                    self.assertIn(reason + "\n", output)
+                    self.assertNotIn("\x1b", output)
+                    self.assertLess(output.index(reason), output.index("Bed is clear"))
+                    self.assertEqual(self.panel_buttons(output), self.panel_buttons(baseline))
+                    self.assertIn("Bed is clear", baseline)
+                    self.assertNotIn(reason, baseline)
+            self.needs_clearing = False
+            output = self.run_host("panel", "print", input="quit\n").stdout
+            self.assertNotIn("Service restarted. Check the bed.", output)
+            self.needs_clearing = True
+        self.assertEqual(self.machine_requests(self.requests), [])
 
     def test_service_explanation_is_printed_in_every_state(self):
         self.controls = []
