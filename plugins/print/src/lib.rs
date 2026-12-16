@@ -38,7 +38,11 @@ fn api(path: &str, post: bool, mesh: bool) -> Result<Value, E> {
 }
 fn api_body(path: &str, post: bool, mesh: bool, body: Option<&Value>) -> Result<Value, E> {
     let (status, value) = request(path, post, mesh, body)?;
-    checked(status, value)
+    if mesh {
+        checked_upload(status, value)
+    } else {
+        checked(status, value)
+    }
 }
 fn request(path: &str, post: bool, mesh: bool, body: Option<&Value>) -> Result<(u16, Value), E> {
     request_method(
@@ -126,6 +130,28 @@ fn checked(status: u16, value: Value) -> Result<Value, E> {
         ));
     }
     Ok(value)
+}
+
+// Upload failures need guidance in addition to the service's diagnosis. In
+// particular, a server-side disk error says nothing about the validity of a 3MF.
+fn checked_upload(status: u16, value: Value) -> Result<Value, E> {
+    let guidance = match status {
+        413 => {
+            "The upload or a job field is too large. Reduce the upload size or shorten the job fields before trying again."
+        }
+        500..=599 => {
+            "The service could not process the upload. Check the service before trying again."
+        }
+        _ => return checked(status, value),
+    };
+    let detail = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    Err(E::Failed(match detail {
+        Some(detail) => format!("{detail} {guidance}"),
+        None => guidance.into(),
+    }))
 }
 
 fn printers() -> Result<Value, E> {
@@ -1317,6 +1343,36 @@ mod tests {
             body: body.into(),
         })
     }
+    #[test]
+    fn upload_errors_preserve_diagnosis_and_offer_status_specific_guidance() {
+        for (status, detail, guidance) in [
+            (
+                500,
+                "Cannot read upload: disk failure.",
+                "The service could not process the upload. Check the service before trying again.",
+            ),
+            (
+                413,
+                "Job name is too large.",
+                "The upload or a job field is too large. Reduce the upload size or shorten the job fields before trying again.",
+            ),
+        ] {
+            let error = checked_upload(status, json!({"error": detail})).unwrap_err();
+            assert_eq!(message(error), format!("{detail} {guidance}"));
+            assert_eq!(
+                message(checked_upload(status, Value::Null).unwrap_err()),
+                guidance
+            );
+        }
+        // A 400 already says what is wrong with the file, so nothing is added.
+        assert_eq!(
+            message(checked_upload(400, json!({"error": "Choose a 3MF zip file."})).unwrap_err()),
+            "Choose a 3MF zip file."
+        );
+        let job = json!({"id": "ready"});
+        assert_eq!(checked_upload(201, job.clone()).unwrap(), job);
+    }
+
     #[test]
     fn api_refusals_preserve_messages_and_use_up_the_confirmation() {
         for status in [400, 409, 422, 429] {

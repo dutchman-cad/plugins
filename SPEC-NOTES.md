@@ -191,7 +191,10 @@ Each entry records the section, question, and this reference host's choice.
 21. **Print API v1 — Fleet controls.**
     The component uses the additive clear route and needs_clearing field, handles
     204 responses, encodes opaque IDs and query values, and displays companion
-    errors as plain text. Physical entries require explicit printer parameters;
+    errors as plain text. Upload failures retain the service message: 500 points
+    to checking the service, 413 asks for a smaller upload or shorter job fields,
+    and 400 shows only the service's own message. Stop remains available after
+    an upload failure. Physical entries require explicit printer parameters;
     start and cancel also require a job. Panel clicks freeze these IDs before
     asking the host. Start also checks its prepared job matches that printer.
     Profile overrides are optional query fields. The companion owns bed clearance,
