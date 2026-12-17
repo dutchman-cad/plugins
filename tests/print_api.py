@@ -40,12 +40,19 @@ class PrintSmoke(unittest.TestCase):
         self.live_job_id = "job/one"
         self.live_job_name = "Selection"
         self.backend_failure = False
+        self.saved_files_error = None
+        self.upload_error = None
         self.detail = None
         self.progress = 0.25
         self.change_on_start = False
+        self.deadline_on_action = None
+        self.deadline_status = 503
+        self.deadline_sent = None
+        self.restart_on_action = None
         self.challenge_seconds = 60
         self.state = "idle"
         self.needs_clearing = True
+        self.needs_clearing_reason = None
         self.controls = ["start", "pause", "resume", "cancel", "stop", "clear"]
         self.error = None
         self.extra_printers = []
@@ -73,6 +80,8 @@ class PrintSmoke(unittest.TestCase):
 
             def do_GET(self):
                 case.requests.append((time.monotonic(), "GET", self.path, {k.lower(): v for k, v in self.headers.items()}, b""))
+                if case.saved_files_error and self.path != "/api/v1/printers":
+                    return self.reply(500, {"error": case.saved_files_error})
                 if case.error:
                     return self.reply(503, {"error": case.error})
                 if self.path == "/api/v1/queue":
@@ -102,11 +111,16 @@ class PrintSmoke(unittest.TestCase):
                                              "seconds_left": 90, "needs_clearing": case.needs_clearing,
                                              "job_id": case.live_job_id, "job_name": case.live_job_name,
                                              "detail": case.detail,
+                                             **({"needs_clearing_reason": case.needs_clearing_reason}
+                                                if case.needs_clearing_reason is not None else {}),
                                              **({"controls": case.controls} if case.controls is not None else {})}] + case.extra_printers)
                 self.reply(404, {"error": "Job expired."})
 
             def do_DELETE(self):
-                case.requests.append((time.monotonic(), "DELETE", self.path, {}, b""))
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                case.requests.append((time.monotonic(), "DELETE", self.path, {}, body))
+                if case.saved_files_error:
+                    return self.reply(500, {"error": case.saved_files_error})
                 entry_id = unquote(self.path.rsplit("/", 1)[-1])
                 case.queue[:] = [e for e in case.queue if e["id"] != entry_id]
                 self.reply(204, None)
@@ -114,7 +128,20 @@ class PrintSmoke(unittest.TestCase):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 case.requests.append((time.monotonic(), "POST", self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                if case.saved_files_error:
+                    # Only Stop and its confirmation remain available when saved
+                    # files are unreadable. Consume the body before refusing.
+                    try:
+                        action = json.loads(body).get("action") if body else None
+                    except (ValueError, AttributeError):
+                        action = None
+                    if not (self.path == "/api/v1/printers/bench/stop" or
+                            (self.path == "/api/v1/confirmations" and action == "stop")):
+                        return self.reply(500, {"error": case.saved_files_error})
                 if self.path.startswith("/api/v1/jobs?"):
+                    if case.upload_error:
+                        status, detail = case.upload_error
+                        return self.reply(status, {"error": detail})
                     if self.headers.get("Content-Type") != "model/3mf":
                         return self.reply(415, {"error": "Send model/3mf."})
                     with zipfile.ZipFile(io.BytesIO(body)) as archive:
@@ -188,6 +215,11 @@ class PrintSmoke(unittest.TestCase):
                 challenge_id = data.get("confirmation") or parse_qs(urlsplit(self.path).query).get("confirmation", [None])[0]
                 if len(values) != 1 or not re.fullmatch("[0-9a-f]{64}", values[0]) or not isinstance(challenge_id, str) or not challenge_id:
                     return self.reply(403, {"error": "Confirmation required."})
+                if case.restart_on_action == action:
+                    case.restart_on_action = None
+                    for old in case.challenges.values():
+                        old["used"] = True
+                    return self.reply(409, {"error": "The service restarted. Ask for a new confirmation."})
                 challenge = case.challenges.get(challenge_id)
                 if values[0] in case.tokens or not challenge or challenge["used"] or challenge["expires_at"] <= time.time():
                     return self.reply(409, {"error": "Invalid, expired or consumed confirmation; confirm again."})
@@ -200,6 +232,12 @@ class PrintSmoke(unittest.TestCase):
                     return self.reply(409, {"error": "The printer changed since you confirmed; confirm again."})
                 challenge["used"] = True
                 case.tokens.add(values[0])
+                if case.deadline_on_action == action:
+                    case.deadline_on_action = None
+                    body = {"error": "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again."}
+                    if case.deadline_sent is not None:
+                        body["sent"] = case.deadline_sent
+                    return self.reply(case.deadline_status, body)
                 if queue_entry is not None:
                     queue_entry["attempted"] = True
                     if case.backend_failure:
@@ -223,6 +261,8 @@ class PrintSmoke(unittest.TestCase):
                 elif action == "stop":
                     case.state = "idle"
                     case.job_state = "cancelled"
+                    case.live_job_id = None
+                    case.live_job_name = None
                     return self.reply(200, {"id": "bench", "name": "Workbench", "model": "Fake", "state": "idle",
                                             "needs_clearing": True, "echo": values[0],
                                             **({"controls": case.controls} if case.controls is not None else {})})
@@ -270,7 +310,7 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(len(self.requests), count)
         self.act("clear")
         run = self.run_host("run", "print", "print", '{"printer":"bench","job":"job/one"}', confirm=True, ok=False)
-        self.assertIn("fresh confirmation challenge", run.stderr)
+        self.assertIn("There is no current review for this action. Request a new review.", run.stderr)
         self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
         run = self.act("print")
         self.assertIn('"echo":"[secret]"', run.stdout)
@@ -399,7 +439,7 @@ class PrintSmoke(unittest.TestCase):
         self.assertTrue(self.queue[0]["attempted"])
         run = self.run_host("panel", "print", input="quit\n")
         self.assertIn("Backend unavailable.", run.stdout)
-        self.assertIn("reserved until removed", run.stdout)
+        self.assertIn("still reserves its printer", run.stdout)
         self.assertNotIn('(id=dispatch:entry/1)', run.stdout)
 
     def test_challenge_binding_expiry_replay_and_header(self):
@@ -476,6 +516,82 @@ class PrintSmoke(unittest.TestCase):
         sent = json.loads(starts[0][4])["confirmation"]
         self.assertIn(self.challenges[sent]["summary"], run.stdout)
 
+    def test_panel_restart_allows_one_click_retry_and_keeps_stop_available(self):
+        self.state = "printing"
+        self.needs_clearing = False
+        self.restart_on_action = "pause"
+        run = self.run_host("panel", "print", confirm=True,
+                            input='{"id":"pause"}\n{"id":"pause"}\n{"id":"stop"}\nquit\n')
+        self.assertIn("The service restarted. Ask for a new confirmation.", run.stdout)
+        pauses = [r for r in self.requests if r[2].endswith("/pause")]
+        stops = [r for r in self.requests if r[2].endswith("/stop")]
+        self.assertEqual(len(pauses), 2)
+        self.assertEqual(len(stops), 1)
+        self.assertNotEqual(json.loads(pauses[0][4])["confirmation"],
+                            json.loads(pauses[1][4])["confirmation"])
+        self.assertNotEqual(pauses[0][3]["plugin-confirmation"],
+                            pauses[1][3]["plugin-confirmation"])
+        self.assertEqual(self.state, "idle")
+        self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
+
+    def test_panel_deadline_refusal_refreshes_and_reconfirms_stop_and_cancel(self):
+        for action in ("stop", "cancel"):
+            for status in (409, 503, 504):
+                with self.subTest(action=action, status=status):
+                    # Cancel withdraws a prepared job that has not started; Stop ends a live one.
+                    live = action != "cancel"
+                    self.state = "printing" if live else "idle"
+                    self.job_state = "printing" if live else "ready"
+                    self.needs_clearing = False
+                    self.deadline_on_action = action
+                    self.live_job_id, self.live_job_name = ("job/one", "Selection") if live else (None, None)
+                    self.deadline_status = status
+                    self.requests.clear()
+                    events = ('{"id":"slice"}\n' if action == "cancel" else '')
+                    events += json.dumps({"id": action}) + "\n"
+                    events += json.dumps({"id": action}) + "\nquit\n"
+                    run = self.run_host("panel", "print", confirm=True, input=events)
+                    self.assertIn("Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.", run.stdout)
+                    self.assertNotIn("Nothing happened at the printer.", run.stdout)
+                    commands = [r for r in self.requests if r[2].endswith("/" + action)]
+                    self.assertEqual(len(commands), 2)
+                    self.assertNotEqual(json.loads(commands[0][4])["confirmation"],
+                                        json.loads(commands[1][4])["confirmation"])
+                    first = self.requests.index(commands[0])
+                    second = self.requests.index(commands[1])
+                    self.assertTrue(any(r[2] == "/api/v1/printers"
+                                        for r in self.requests[first + 1:second]))
+                    self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
+
+    def test_panel_not_sent_refreshes_and_reconfirms_all_controls(self):
+        for action in ("stop", "cancel", "pause", "resume"):
+            for status in (409, 503, 504):
+                with self.subTest(action=action, status=status):
+                    self.deadline_sent = False
+                    live = action != "cancel"
+                    self.state = "paused" if action == "resume" else "printing" if live else "idle"
+                    self.live_job_id, self.live_job_name = ("job/one", "Selection") if live else (None, None)
+                    self.job_state = "printing" if live else "ready"
+                    self.needs_clearing = False
+                    self.deadline_on_action = action
+                    self.deadline_status = status
+                    self.requests.clear()
+                    events = ('{"id":"slice"}\n' if action == "cancel" else '')
+                    events += json.dumps({"id": action}) + "\n"
+                    events += json.dumps({"id": action}) + "\nquit\n"
+                    run = self.run_host("panel", "print", confirm=True, input=events)
+                    self.assertIn("Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.", run.stdout)
+                    self.assertIn("Nothing happened at the printer.", run.stdout)
+                    commands = [r for r in self.requests if r[2].endswith("/" + action)]
+                    self.assertEqual(len(commands), 2)
+                    self.assertNotEqual(json.loads(commands[0][4])["confirmation"],
+                                        json.loads(commands[1][4])["confirmation"])
+                    first = self.requests.index(commands[0])
+                    second = self.requests.index(commands[1])
+                    self.assertTrue(any(r[2] == "/api/v1/printers"
+                                        for r in self.requests[first + 1:second]))
+                    self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
+
     def test_panel_refreshes_expired_challenges(self):
         self.challenge_seconds = 2
         process = subprocess.Popen(self.args + ["panel", "print"], cwd=ROOT, env=self.env,
@@ -551,7 +667,7 @@ class PrintSmoke(unittest.TestCase):
                 self.state = state
                 run = self.run_host("panel", "print", input='{"id":"slice"}\nquit\n')
                 self.assertEqual(self.panel_buttons(run.stdout), {"slice": "true"})
-                self.assertEqual(run.stdout.count("This printer is monitoring only."), 2)
+                self.assertEqual(run.stdout.count("This printer only reports its status. Use its own controls to operate it."), 2)
         self.assertEqual(self.reviewed_actions(), [])
         self.run_host("run", "print", "review", '{"action":"clear","printer":"bench"}', ok=False)
         self.assertEqual(self.reviewed_actions(), [])
@@ -562,7 +678,7 @@ class PrintSmoke(unittest.TestCase):
         before, after = run.stdout.split("Print selected bodies")[1:]
         self.assertIn("clear", self.panel_buttons(before))
         self.assertEqual(self.panel_buttons(after), {"slice": "true"})
-        self.assertIn("This printer is monitoring only.", after)
+        self.assertIn("This printer only reports its status. Use its own controls to operate it.", after)
         self.assertEqual(self.reviewed_actions(), ["clear"])
         self.assertTrue(all(c["printer"] == "bench" for c in self.challenges.values()))
 
@@ -574,9 +690,108 @@ class PrintSmoke(unittest.TestCase):
                 run = self.run_host("panel", "print", input='{"id":"slice"}\nquit\n')
                 self.assertEqual(self.panel_buttons(run.stdout),
                                  {"slice": "true", "stop": "false" if state == "idle" else "true"})
-                self.assertNotIn("monitoring only", run.stdout)
+                self.assertNotIn("This printer only reports its status", run.stdout)
         self.assertTrue(self.reviewed_actions())
         self.assertEqual(set(self.reviewed_actions()), {"stop"})
+
+    def test_unreadable_saved_files_keep_stop_usable_after_other_requests_fail(self):
+        self.controls = ["stop"]
+        self.saved_files_error = "Saved files cannot be read. Repair the service data; Stop is still available."
+        self.detail = self.saved_files_error
+        for state in ("attention", "printing"):
+            with self.subTest(state=state):
+                self.state, self.live_job_id = state, "job/one"
+                self.requests.clear()
+                self.check_only_stop_works()
+
+    def test_upload_errors_keep_service_diagnosis_and_stop_available(self):
+        for status, detail, guidance in (
+                (500, "Cannot read upload: disk failure.", "Check the service before trying again."),
+                (413, "Job name is too large.", "Prepare a smaller job before trying again."),
+                (400, "Choose a 3MF zip file.", "Choose a 3MF zip file.")):
+            with self.subTest(status=status):
+                self.upload_error = status, detail
+                self.state = "printing"
+                self.live_job_id, self.live_job_name = "job/one", "Selection"
+                self.job_state = "ready"
+                self.requests.clear()
+                run = self.run_host(
+                    "panel", "print", confirm=True,
+                    input='{"id":"slice"}\n{"id":"stop"}\nquit\n')
+                self.assertIn(detail, run.stdout)
+                self.assertIn(guidance, run.stdout)
+                panels = run.stdout.split("Print selected bodies")[1:]
+                self.assertGreaterEqual(len(panels), 3)
+                self.assertEqual(self.panel_buttons(panels[1]).get("stop"), "true")
+                self.assertTrue(any(r[1] == "POST" and r[2].startswith("/api/v1/jobs?")
+                                    for r in self.requests))
+                self.assertEqual(sum(r[2] == "/api/v1/printers/bench/stop"
+                                     for r in self.requests), 1)
+                self.assertFalse(any(r[2].endswith("/start") for r in self.requests))
+
+    def test_bed_check_reason_present_and_absent_preserves_controls(self):
+        for state in ("idle", "printing", "paused", "attention", "offline", "error", "busy"):
+            self.state = state
+            self.needs_clearing_reason = None
+            baseline = self.run_host("panel", "print", input="quit\n").stdout
+            for reason in ("Stopped. Check the bed.", "Cancelled. Check the bed.",
+                           "Service restarted. Check the bed."):
+                with self.subTest(state=state, reason=reason):
+                    self.needs_clearing_reason = "  " + reason + "\x1b  "
+                    output = self.run_host("panel", "print", input="quit\n").stdout
+                    self.assertIn(reason + "\n", output)
+                    self.assertNotIn("\x1b", output)
+                    last = output.rsplit("Print selected bodies", 1)[1]
+                    self.assertLess(last.index(reason), last.index("Bed is clear"))
+                    self.assertEqual(self.panel_buttons(output), self.panel_buttons(baseline))
+                    self.assertIn("Bed is clear", baseline)
+                    self.assertNotIn(reason, baseline)
+            self.needs_clearing = False
+            output = self.run_host("panel", "print", input="quit\n").stdout
+            self.assertNotIn("Service restarted. Check the bed.", output)
+            self.needs_clearing = True
+        self.assertEqual(self.machine_requests(self.requests), [])
+
+    def test_service_explanation_is_printed_in_every_state(self):
+        self.controls = []
+        self.detail = "Saved data needs repair. " + "Read the instructions. " * 16 + "Repair it now!"
+        for state in ("idle", "printing", "paused", "offline", "attention", "error", "busy"):
+            with self.subTest(state=state):
+                self.state = state
+                run = self.run_host("panel", "print", input="quit\n")
+                self.assertIn(self.detail + "\n", run.stdout)
+
+    def check_only_stop_works(self):
+        # Both a read and a preparation fail before Stop is pressed.
+        # The fake refuses every route except the list and Stop flow.
+        run = self.run_host(
+            "panel", "print", confirm=True,
+            input='{"id":"check"}\n{"id":"slice"}\n{"id":"stop"}\nquit\n')
+        self.assertIn(self.detail, run.stdout)
+        panels = run.stdout.split("Print selected bodies")[1:]
+        self.assertGreaterEqual(len(panels), 4)
+        for panel in panels[:-1]:
+            self.assertIn(self.detail, panel)
+            self.assertEqual(self.panel_buttons(panel),
+                             {"slice": "true", "stop": "true"})
+        self.assertEqual(self.panel_buttons(panels[-1]),
+                         {"slice": "true", "stop": "false"})
+        self.assertEqual(set(self.reviewed_actions()), {"stop"})
+        self.assertTrue(any(r[2] == "/api/v1/printers/bench/check"
+                            for r in self.requests))
+        self.assertTrue(any(r[1] == "POST" and r[2].startswith("/api/v1/jobs?")
+                            for r in self.requests))
+        stops = [r for r in self.requests
+                 if r[2] == "/api/v1/printers/bench/stop"]
+        self.assertEqual(len(stops), 1)
+        challenge = self.challenges[json.loads(stops[0][4])["confirmation"]]
+        self.assertEqual((challenge["action"], challenge["job"]), ("stop", None))
+        self.assertFalse(any(r[2].endswith(("/start", "/pause", "/resume"))
+                             for r in self.requests))
+        self.assertEqual(self.state, "idle")
+        self.assertEqual(self.job_state, "cancelled")
+        self.assertIsNone(self.live_job_id)
+        self.assertIn(self.detail, panels[-1])
 
     def test_repetier_controls_hide_pause_resume_and_stop(self):
         self.controls = ["start", "cancel", "clear"]
@@ -610,7 +825,7 @@ class PrintSmoke(unittest.TestCase):
                     "stop": "false" if state == "idle" else "true",
                     "cancel": "true" if state == "idle" else "false",
                     "clear": "true" if state == "idle" else "false"})
-                self.assertNotIn("monitoring only", run.stdout)
+                self.assertNotIn("This printer only reports its status", run.stdout)
         self.assertEqual(set(self.reviewed_actions()), {"pause", "resume", "stop", "cancel", "clear"})
         self.state = "idle"
         self.needs_clearing = False
@@ -777,13 +992,13 @@ class PrintSmoke(unittest.TestCase):
         self.extra_printers = [{"id": "ender", "name": "Ender", "state": "printing", "progress": 0.5, "job_name": "Bracket", "controls": []}]
         run = self.run_host("panel", "print", input='{"id":"select:ender"}\nquit\n')
         # After selecting, the monitoring-only printer is the selected one.
-        self.assertIn("This printer is monitoring only.", run.stdout.rsplit("Farm overview", 1)[1])
+        self.assertIn("This printer only reports its status. Use its own controls to operate it.", run.stdout.rsplit("Farm overview", 1)[1])
         self.assertIn('Selected: Ender (id=', run.stdout.rsplit("Farm overview", 1)[1])
         self.assertIn('Select Workbench (id=', run.stdout.rsplit("Farm overview", 1)[1])
         self.assertTrue(all(r[1] == "GET" for r in self.requests), self.requests)
         self.assertEqual(self.challenges, {})
         run = self.run_host("panel", "print", input='{"id":"select:nowhere"}\nquit\n')
-        self.assertIn("Printer no longer exists.", run.stdout)
+        self.assertIn("This printer is no longer available. Choose another printer.", run.stdout)
         self.assertTrue(all(r[1] == "GET" for r in self.requests))
 
     def test_overview_pages_long_printer_lists(self):
