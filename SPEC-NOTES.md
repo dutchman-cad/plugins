@@ -191,12 +191,26 @@ Each entry records the section, question, and this reference host's choice.
 21. **Print API v1 — Fleet controls.**
     The component uses the additive clear route and needs_clearing field, handles
     204 responses, encodes opaque IDs and query values, and displays companion
-    errors as plain text. Physical entries require explicit printer parameters;
+    errors as plain text. Upload failures retain the service message: 500 points
+    to checking the service, 413 asks for a smaller upload or shorter job fields,
+    and 400 shows only the service's own message. Stop remains available after
+    an upload failure. Physical entries require explicit printer parameters;
     start and cancel also require a job. Panel clicks freeze these IDs before
     asking the host. Start also checks its prepared job matches that printer.
     Profile overrides are optional query fields. The companion owns bed clearance,
-    fresh telemetry, prepared-file integrity and token reuse checks. No machine
-    action is retried automatically.
+    fresh telemetry, prepared-file integrity and token reuse checks. When a bed
+    check is required, the panel shows the optional needs_clearing_reason beside
+    the Bed is clear control, with the same cleanup as other service text. This
+    explains checks after Stop, Cancel of a started job, or a service restart.
+    Missing or empty reasons preserve the existing wording for older services;
+    Stop availability is unchanged. No machine
+    action is retried automatically. A 409 saying "The service restarted. Ask
+    for a new confirmation." is shown unchanged and invalidates cached reviews,
+    rather than recording a dispatched command. The next click asks for fresh
+    approval; Stop remains available with a fresh review too. Stop, Cancel,
+    Pause and Resume errors with sent: false retain the service text and say
+    nothing happened at the printer, consume the review and refresh status.
+    Without that field, the existing uncertain-outcome behavior is preserved.
 22. **Build dependencies — cadmpeg revision.**
     Importer dependencies use fb1cd0a, matching the sibling Dutchman core. Mixed
     revisions produce incompatible CADIR and report types. The geometry-only

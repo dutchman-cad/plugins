@@ -250,12 +250,12 @@ class PrintEndToEnd(unittest.TestCase):
         # Neither host approval alone nor a bare API request authorizes movement.
         missing = {"printer": "bench", "job": job["id"]}
         run = self.entry("print", missing, confirm=True, ok=False)
-        self.assertIn("fresh confirmation challenge", run.stderr)
+        self.assertIn("There is no current review for this action. Request a new review.", run.stderr)
         self.refused(job_path + "/start", {}, 403, secrets.token_hex(32))
         self.assertEqual(self.get(job_path)["state"], "ready")
 
         run = self.entry("clear", {"printer": "bench"}, confirm=True, ok=False)
-        self.assertIn("fresh confirmation challenge", run.stderr)
+        self.assertIn("There is no current review for this action. Request a new review.", run.stderr)
         clear, clear_params = self.review("clear")
         self.assertTrue(clear["observed"]["needs_clearing"])
         self.refused("/api/v1/printers/bench/clear",
@@ -284,12 +284,12 @@ class PrintEndToEnd(unittest.TestCase):
         # The component refuses a second Print; the real server also rejects replay
         # even with a fresh host-style header. No automatic retry is authorized.
         run = self.entry("print", start_params, confirm=True, ok=False)
-        self.assertIn("fresh confirmation challenge", run.stderr)
+        self.assertIn("There is no current review for this action. Request a new review.", run.stderr)
         self.refused(job_path + "/start", {"confirmation": start["id"]},
                      409, secrets.token_hex(32))
         self.assertEqual(self.get(job_path)["state"], "printing")
         run = self.entry("stop", {"printer": "bench"}, confirm=True, ok=False)
-        self.assertIn("fresh confirmation challenge", run.stderr)
+        self.assertIn("There is no current review for this action. Request a new review.", run.stderr)
         self.refused("/api/v1/printers/bench/stop", {}, 403, secrets.token_hex(32))
 
         stop, stop_params = self.review("stop")
