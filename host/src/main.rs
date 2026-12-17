@@ -79,7 +79,8 @@ async fn main() -> Result<()> {
         let (name, address) = supplied
             .split_once('=')
             .context("--local requires name=origin")?;
-        dutchman_plugins::local::origin(address).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        dutchman_plugins::local::origin(address)
+            .map_err(dutchman_plugins::bindings::plugin_error)?;
         anyhow::ensure!(
             settings
                 .addresses
