@@ -762,7 +762,7 @@ impl Plugin {
                 }
                 _ => anyhow::bail!("Plugin has no command world"),
             }
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            .map_err(crate::bindings::plugin_error)?;
             policy::json(&result)?;
             self.record_version()?;
             Ok(result)
@@ -815,7 +815,7 @@ impl Plugin {
                 .solidcraft_plugin_importer()
                 .call_import_design(&mut store, &info)
                 .await?
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                .map_err(crate::bindings::plugin_error)?;
             ensure!(report.len() <= 65536, "limit: report exceeds 64 KiB");
             self.record_version()?;
             Ok((std::mem::take(&mut store.data_mut().output), report))
@@ -1117,7 +1117,7 @@ impl Plugin {
             p.solidcraft_plugin_panel()
                 .call_handle(&mut store, &event)
                 .await?
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                .map_err(crate::bindings::plugin_error)?;
             // Render and markers each have their own per-call counters, sharing only this successful instance.
             let queued = std::mem::take(&mut store.data_mut().queued);
             store.data_mut().reset(false);
@@ -1148,7 +1148,7 @@ impl Plugin {
                 p.solidcraft_plugin_panel()
                     .call_handle(&mut store, &event)
                     .await?
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    .map_err(crate::bindings::plugin_error)?;
                 ensure!(
                     store.data().queued.is_empty(),
                     "Executed notifications cannot queue more work in this text host"
