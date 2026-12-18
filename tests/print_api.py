@@ -672,9 +672,11 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(before.count(warning), 1)
         self.assertNotIn(warning, after)
         self.last_save_failed_at = None
-        recovered = self.run_host("panel", "print", input="quit\n")
+        # The panel remembers the printer chosen above, so choose the first one again.
+        recovered = self.run_host("panel", "print", input='{"id":"status","inputs":{"printer":0}}\nquit\n')
         self.assertNotIn(warning, recovered.stdout)
-        self.assertEqual(self.panel_buttons(before), self.panel_buttons(recovered.stdout))
+        self.assertEqual(self.panel_buttons(before),
+                         self.panel_buttons(recovered.stdout.split("Print selected bodies")[-1]))
 
     def test_monitoring_only_has_no_machine_buttons_or_challenges(self):
         self.controls = []
