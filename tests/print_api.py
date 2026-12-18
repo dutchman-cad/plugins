@@ -42,6 +42,7 @@ class PrintSmoke(unittest.TestCase):
         self.backend_failure = False
         self.saved_files_error = None
         self.upload_error = None
+        self.last_save_failed_at = None
         self.detail = None
         self.progress = 0.25
         self.change_on_start = False
@@ -111,6 +112,8 @@ class PrintSmoke(unittest.TestCase):
                                              "seconds_left": 90, "needs_clearing": case.needs_clearing,
                                              "job_id": case.live_job_id, "job_name": case.live_job_name,
                                              "detail": case.detail,
+                                             **({"last_save_failed_at": case.last_save_failed_at}
+                                                if case.last_save_failed_at is not None else {}),
                                              **({"needs_clearing_reason": case.needs_clearing_reason}
                                                 if case.needs_clearing_reason is not None else {}),
                                              **({"controls": case.controls} if case.controls is not None else {})}] + case.extra_printers)
@@ -659,6 +662,21 @@ class PrintSmoke(unittest.TestCase):
 
     def reviewed_actions(self):
         return [json.loads(r[4])["action"] for r in self.requests if r[2] == "/api/v1/confirmations"]
+
+    def test_save_failure_warning_follows_selected_printer(self):
+        warning = "The print service could not save its state. Check its data folder's free space and write access."
+        self.last_save_failed_at = 0
+        self.extra_printers = [{"id": "older", "name": "Older", "state": "idle"}]
+        run = self.run_host("panel", "print", input='{"id":"status","inputs":{"printer":1}}\nquit\n')
+        before, after = run.stdout.split("Print selected bodies")[1:]
+        self.assertEqual(before.count(warning), 1)
+        self.assertNotIn(warning, after)
+        self.last_save_failed_at = None
+        # The panel remembers the printer chosen above, so choose the first one again.
+        recovered = self.run_host("panel", "print", input='{"id":"status","inputs":{"printer":0}}\nquit\n')
+        self.assertNotIn(warning, recovered.stdout)
+        self.assertEqual(self.panel_buttons(before),
+                         self.panel_buttons(recovered.stdout.split("Print selected bodies")[-1]))
 
     def test_monitoring_only_has_no_machine_buttons_or_challenges(self):
         self.controls = []
