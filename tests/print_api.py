@@ -581,7 +581,8 @@ class PrintSmoke(unittest.TestCase):
                     events += json.dumps({"id": action}) + "\nquit\n"
                     run = self.run_host("panel", "print", confirm=True, input=events)
                     self.assertIn("Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.", run.stdout)
-                    self.assertIn("Nothing happened at the printer.", run.stdout)
+                    # The service text already says nothing was sent; the panel does not repeat it.
+                    self.assertNotIn("Nothing happened at the printer.", run.stdout)
                     commands = [r for r in self.requests if r[2].endswith("/" + action)]
                     self.assertEqual(len(commands), 2)
                     self.assertNotEqual(json.loads(commands[0][4])["confirmation"],

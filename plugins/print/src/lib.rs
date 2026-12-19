@@ -304,19 +304,14 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
         // No command was dispatched. Every cached review, Stop's included, was already
         // dropped above; rendering obtains fresh reviews from the new service.
         return Err(invalid(if not_sent {
-            format!("{SERVICE_RESTARTED} Nothing happened at the printer.")
+            with_nothing_happened(SERVICE_RESTARTED)
         } else {
             SERVICE_RESTARTED.to_string()
         }));
     }
     let result = checked(status, value);
     if not_sent {
-        return result.map_err(|error| {
-            invalid(format!(
-                "{} Nothing happened at the printer.",
-                message(error)
-            ))
-        });
+        return result.map_err(|error| invalid(with_nothing_happened(&message(error))));
     }
     result
 }
@@ -328,6 +323,18 @@ fn forget_reviews() -> Result<(), E> {
         save(&format!("challenge_{action}"), &Value::Null)?;
     }
     Ok(())
+}
+/// Adds the panel's "nothing happened" line unless the service text already says nothing was sent.
+fn with_nothing_happened(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if ["nothing was sent", "not sent", "was not sent"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        text.to_string()
+    } else {
+        format!("{text} Nothing happened at the printer.")
+    }
 }
 const SERVICE_RESTARTED: &str = "The service restarted. Ask for a new confirmation.";
 fn service_restarted(status: u16, value: &Value) -> bool {
@@ -1582,6 +1589,26 @@ mod tests {
     }
 
     #[test]
+    fn nothing_happened_line_is_added_once() {
+        assert_eq!(
+            with_nothing_happened("Bed needs inspection."),
+            "Bed needs inspection. Nothing happened at the printer."
+        );
+        assert_eq!(
+            with_nothing_happened(SERVICE_RESTARTED),
+            format!("{SERVICE_RESTARTED} Nothing happened at the printer.")
+        );
+        for text in [
+            "Nothing was sent because the printer was busy.",
+            "The printer connection was lost before the command was sent. It was not sent; read fresh status.",
+            "NOT SENT: read fresh status.",
+            "The command was not sent.",
+        ] {
+            assert_eq!(with_nothing_happened(text), text);
+        }
+    }
+
+    #[test]
     fn restart_detection_requires_the_specific_conflict_response() {
         assert!(!service_restarted(
             500,
@@ -1627,12 +1654,8 @@ mod tests {
                         .push_back(reply(status, body.to_string().as_bytes()))
                 });
                 let error = message(machine("/unused", entry, &params).unwrap_err());
-                let expected = if sent == Some(false) {
-                    format!("{REFUSAL} Nothing happened at the printer.")
-                } else {
-                    REFUSAL.to_string()
-                };
-                assert_eq!(error, expected);
+                // The service text already says nothing was sent, so it is not repeated.
+                assert_eq!(error, REFUSAL);
                 assert!(load(&challenge_key(entry, &params)).is_null());
                 REPLIES.with(|v| {
                     v.borrow_mut()
