@@ -327,7 +327,7 @@ fn forget_reviews() -> Result<(), E> {
 /// Adds the panel's "nothing happened" line unless the service text already says nothing was sent.
 fn with_nothing_happened(text: &str) -> String {
     let lower = text.to_lowercase();
-    if ["nothing was sent", "not sent", "was not sent"]
+    if ["nothing was sent", "not sent"]
         .iter()
         .any(|phrase| lower.contains(phrase))
     {
