@@ -1286,6 +1286,12 @@ impl panel::Guest for Print {
         if let Some(error) = load("error").as_str() {
             items.push(text(error.chars().take(1024).collect()));
         }
+        if current.is_some_and(|p| !p["last_save_failed_at"].is_null()) {
+            items.push(text(
+                "The print service could not save its state. Check its data folder's free space and write access."
+                    .into(),
+            ));
+        }
         items.push(button("check", "Check printer", current.is_some()));
         let check = load("check");
         if current.is_some() && check["printer"] == selected {
@@ -1379,6 +1385,34 @@ mod component_exports {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_failure_warning_follows_selected_report() {
+        use panel::Guest;
+        let warning = "The print service could not save its state. Check its data folder's free space and write access.";
+        save(
+            "printers",
+            &json!([
+                {"id": "bench", "state": "printing", "last_save_failed_at": 0},
+                {"id": "older", "state": "idle"},
+                {"id": "recovered", "state": "idle", "last_save_failed_at": null}
+            ]),
+        )
+        .unwrap();
+        for (selected, expected) in [("bench", 1), ("older", 0), ("recovered", 0), ("missing", 0)] {
+            save("printer", &json!(selected)).unwrap();
+            let items = Print::render();
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|item| matches!(item,
+                panel::Item::Text(t) if t.text == warning))
+                    .count(),
+                expected
+            );
+        }
+        VALUES.with(|v| v.borrow_mut().clear());
+    }
 
     use std::cell::RefCell;
     thread_local! {
