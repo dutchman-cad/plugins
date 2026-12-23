@@ -2,6 +2,10 @@
 
 This host and its original plugins are MIT OR Apache-2.0; see LICENSE-MIT and LICENSE-APACHE.
 
+A package also holds `THIRD-PARTY-NOTICES.txt`, with the licenses of the crates it is built
+from, and `licenses/`, with the license and NOTICE files of the sibling projects. The sibling
+revisions a package is built from are pinned in `.github/workflows/ci.yml` and `Cargo.toml`.
+
 - `spec/plugin-interface.md`, `spec/solidcraft-plugin.wit`, and the byte-for-byte copy
   `wit/solidcraft-plugin.wit`: SolidCraft, Apache-2.0, proposed plugin interface,
   PR https://github.com/tangency-labs/solidcraft/pull/4980, head `5a2ab161`.
@@ -10,7 +14,7 @@ This host and its original plugins are MIT OR Apache-2.0; see LICENSE-MIT and LI
   Used for control discovery, token authentication, transport, and request envelopes.
 - Dutchman core: path dependency from ../dutchman; adapted SolidCraft writer helpers
   are local copies from that checkout,
-  Apache-2.0, inspected checkout `90d67b49756c528b5b0b790671358486bd4bec4e`.
+  Apache-2.0, copied from commit `90d67b49756c528b5b0b790671358486bd4bec4e`.
   `plugins/importer-common/src/decode.rs` is adapted from that checkout's
   crates/dutchman-core/src/decode.rs: removed filesystem format detection and upstream tests.
   Panic guards and neutral-model validation are preserved; codec selection is
@@ -23,10 +27,10 @@ This host and its original plugins are MIT OR Apache-2.0; see LICENSE-MIT and LI
   Apache-2.0. step.rs is adapted from the same writer: it constructs StepCodec
   directly and inspects helix definitions through typed fields instead of serializing
   the entire model, preserving the guarded restatement and its loss checks.
-- cadmpeg dependencies: Apache-2.0, pinned through Dutchman to
-  `66550bbc598eed1218706d704819d47e211cccd1`; only its clean-room Rust codecs are used.
-- Pilot portable core: ../sc-pilot-wasmcore at
-  `13b12104db4500a98967623e52e8a08202b2c700`, Apache-2.0.
+- cadmpeg dependencies: Apache-2.0, at the revision in the importer `Cargo.toml`
+  files; only its clean-room Rust codecs are used.
+- Pilot portable core: the `dutchman-pilot` crate from https://github.com/dutchman-cad/pilot,
+  Apache-2.0, at the revision in `Cargo.toml`.
   Its bundled public command catalogue, deterministic lookup, and planner are used;
   default proxy/model/network features are disabled.
 - `examples/generated_unit_cube.f3d`: synthetic 10 mm cube, one body, six faces.

@@ -121,6 +121,10 @@ The workflow refuses a tag that does not match the version, a commit without gre
 or a release. Sibling revisions come from `ci.yml`. A manual run on a branch only builds the
 packages.
 
+Packaging runs `scripts/license-notices.py`, which needs Cargo and the sibling checkouts. It
+writes `THIRD-PARTY-NOTICES.txt` and `licenses/` into the package, and stops on a crate with no
+license expression or text, or a license it does not allow.
+
 ## Building and testing
 
 The Python smoke tests are Linux-only. Host unit tests run on all three operating

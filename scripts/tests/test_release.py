@@ -157,6 +157,11 @@ class Release(unittest.TestCase):
         self.pack("Linux-X64", mode=0o644)
         self.refuses_draft("cannot be run")
 
+    def test_a_package_without_its_notices(self):
+        self.pack_all()
+        self.pack("Linux-X64", without=["THIRD-PARTY-NOTICES.txt"])
+        self.refuses_draft("THIRD-PARTY-NOTICES.txt")
+
     def test_a_release_that_already_exists(self):
         self.pack_all()
         self.answer(tags=["v0.1.0"])
@@ -179,8 +184,14 @@ class Release(unittest.TestCase):
         (self.root / "dist").mkdir()
         env = {k: v for k, v in os.environ.items()
                if k not in ("CARGO_TARGET_DIR", "RUNNER_OS", "EXE_SUFFIX")}
-        # `true` stands in for Python, so no terminal session is started.
-        env["PYTHON"] = "true"
+        # A stand-in for Python: it writes the notice files (test_license_notices.py covers the
+        # real script) and starts no terminal session.
+        python = self.root / "bin/python"
+        python.write_text("#!/bin/sh\n[ \"$1\" = scripts/license-notices.py ] || exit 0\n" + "".join(
+            f'mkdir -p "$2/{Path(name).parent}" && echo x > "$2/{name}"\n'
+            for name in release.NOTICES))
+        python.chmod(0o755)
+        env["PYTHON"] = str(python)
         for platform in ("Linux-X64", "macOS-ARM64"):
             env["ARCHIVE"] = f"dist/{release.archive_name('0.1.0', platform)}"
             subprocess.run(["bash", "scripts/package-bundle.sh"], cwd=self.root, env=env,

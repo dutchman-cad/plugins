@@ -14,6 +14,8 @@ mkdir -p bundle/examples
 cp -R component-artifact/examples/. bundle/examples/
 cp "$target/dutchman-plugins${EXE_SUFFIX}" "$target/dutchman-print${EXE_SUFFIX}" bundle/
 cp README.md LICENSE-MIT LICENSE-APACHE ATTRIBUTION.md bundle/
+# Third-party and sibling license texts; stops on a crate without one.
+"$PYTHON" scripts/license-notices.py bundle
 # Exercise discovery from outside the package directory.
 "bundle/dutchman-plugins${EXE_SUFFIX}" list
 "bundle/dutchman-plugins${EXE_SUFFIX}" check bundle/examples/print

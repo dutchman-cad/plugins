@@ -21,6 +21,11 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("Linux-X64", "macOS-ARM64", "Windows-X64")
 PINS = ("BRIDGE_REV", "DUTCHMAN_REV", "PRINT_REV")
+# What scripts/license-notices.py must have written. A sibling may bring more files.
+NOTICES = ("THIRD-PARTY-NOTICES.txt", "licenses/cadmpeg/LICENSE",
+           *(f"licenses/{name}/{file}" for name in ("dutchman", "pilot", "print")
+             for file in ("LICENSE", "NOTICE")))
+SIBLING_FILE = re.compile(r"licenses/(bridge|cadmpeg|dutchman|pilot|print)/[^/]+")
 NUMBER = r"(0|[1-9][0-9]*)"
 VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}(-rc\.[1-9][0-9]*)?"
 
@@ -106,7 +111,7 @@ def package_files(platform: str, root: Path) -> tuple[set[str], set[str]]:
     """Every file a package holds, and which of them are programs."""
     suffix = ".exe" if platform.startswith("Windows") else ""
     programs = {f"dutchman-plugins{suffix}", f"dutchman-print{suffix}"}
-    files = programs | {"README.md", "LICENSE-MIT", "LICENSE-APACHE", "ATTRIBUTION.md"}
+    files = programs | {"README.md", "LICENSE-MIT", "LICENSE-APACHE", "ATTRIBUTION.md", *NOTICES}
     for manifest in root.glob("examples/*/plugin.json"):
         component = json.loads(manifest.read_bytes())["component"]
         folder = f"examples/{manifest.parent.name}"
@@ -134,9 +139,11 @@ def verify(version: str, root: Path = ROOT) -> list[Path]:
         except (tarfile.TarError, EOFError, OSError) as error:
             raise Refused(f"{archive.name} cannot be read ({error}). Rerun all jobs.") from error
         wanted, programs = package_files(platform, root)
-        if set(members) != wanted or not all(i.isreg() and i.size for i in members.values()):
-            raise Refused(f"{archive.name} is missing {sorted(wanted - set(members))}, has "
-                          f"unexpected {sorted(set(members) - wanted)}, or holds an empty file. "
+        missing = wanted - set(members)
+        extra = {name for name in set(members) - wanted if not SIBLING_FILE.fullmatch(name)}
+        if missing or extra or not all(i.isreg() and i.size for i in members.values()):
+            raise Refused(f"{archive.name} is missing {sorted(missing)}, has "
+                          f"unexpected {sorted(extra)}, or holds an empty file. "
                           "Check scripts/package-bundle.sh and the build jobs.")
         if not platform.startswith("Windows"):
             plain = sorted(name for name in programs if members[name].mode & 0o111 != 0o111)
