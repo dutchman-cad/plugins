@@ -135,7 +135,7 @@ reads components from `CARGO_TARGET_DIR` (default `./target`), with Cargo's defa
 job count. Local queued builds continue to use three jobs.
 
 `python3 tests/print_e2e.py` runs additional smoke tests against the real
-Dutchman Print companion pinned by CI at `PRINT_REV=639cd9ac161d26b48bf7f8e46ff3fbf6ed0115ef`.
+Dutchman Print companion pinned by CI at `PRINT_REV=0cb3a9f6e5ae1bde14624aece850cdc457731ae6`.
 It prepares a synthetic mesh with the built-in simulated backend (no slicer needed),
 checks separate Bed is clear and Print challenges, verifies printing, then uses a
 printer-level Stop challenge and checks cancellation and replay refusal. It also checks
@@ -228,7 +228,8 @@ every 30 seconds otherwise.
 A printer in `attention` (waiting for a person) or `busy` (a non-print operation is
 running) shows the companion's reason under its row. Attention also marks the widget.
 Stop ends whatever job is live, including one started outside Print, and is the only
-action offered in attention. Cancel withdraws a prepared job that has not started.
+action offered in attention. Stop also stays available when a printer reports a state the
+panel does not know, and when its Stop review fails; pressing it asks for a new review. Cancel withdraws a prepared job that has not started.
 
 The panel opens with a Farm overview: a summary line (printer count, how many are
 printing, idle, need a bed check (every printer reporting `needs_clearing`, whatever its state), or are offline or in error, and the queue length) and one
@@ -243,8 +244,8 @@ printer. Rows show FIFO position, job name, target, proposed printer and refusal
 with Remove and Move up controls. Proposals are advisory and start nothing. Dispatch
 appears only with a proposed printer and shows a fresh Start summary for personal
 approval, using the same physical confirmation flow as Print. Bed clearance needs its
-own separate approval. Each challenge is sent once; dispatch is never retried. Failed
-or attempted entries keep their printer reserved until removed: check the tracked job
+own separate approval. Each challenge is sent once; dispatch is never retried.
+Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. Recent prints shows the selected printer's
 newest five history records with job name, outcome, ended time and duration (including

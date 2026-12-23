@@ -294,8 +294,7 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     forget_reviews()?;
     save("review_pending", &Value::Null)?;
     let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
-    let not_sent =
-        value["sent"] == false && matches!(entry, "stop" | "cancel" | "pause" | "resume");
+    let not_sent = value["sent"] == false;
     if not_sent || status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
@@ -505,6 +504,13 @@ fn busy(p: &Value) -> bool {
         Some("printing" | "paused" | "attention")
     )
 }
+/// A status word this panel does not know. It may hide a live job, so Stop stays offered.
+fn unknown_state(p: &Value) -> bool {
+    !matches!(
+        p["state"].as_str(),
+        Some("idle" | "printing" | "paused" | "attention" | "busy" | "offline" | "error")
+    )
+}
 fn short(s: &str) -> String {
     let value: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
     if value.is_empty() {
@@ -576,7 +582,8 @@ fn reviewed_button_params(
                 Ok(value) => challenge = value,
                 Err(error) => {
                     items.push(text(message(error)));
-                    items.push(button(id, label, false));
+                    // A failed review never takes Stop away: pressing it asks again.
+                    items.push(button(id, label, entry == "stop"));
                     return;
                 }
             }
@@ -1009,7 +1016,8 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
             {
                 items.push(text(reason.chars().take(1024).collect()));
             }
-            if entry["attempted"] == true || entry["reason"].is_string() {
+            // A reason alone is not a reservation: a Start that was not sent leaves one.
+            if entry["attempted"] == true {
                 items.push(text("This queued job still reserves its printer after a start attempt. Check the job and printer before removing it.".into()));
             }
             items.push(button(&format!("remove:{id}"), "Remove from queue", true));
@@ -1258,6 +1266,16 @@ impl panel::Guest for Print {
                     panel::WidgetState::Busy
                 },
             )
+        } else if let Some(p) = fleet.iter().find(|p| unknown_state(p)) {
+            // Not "idle": the panel cannot tell what this printer is doing.
+            (
+                vec![
+                    short(p["name"].as_str().unwrap_or("Printer")),
+                    short(p["state"].as_str().unwrap_or("unknown")),
+                ],
+                None,
+                panel::WidgetState::Attention,
+            )
         } else {
             (
                 vec![idle_summary(fleet.len())],
@@ -1348,7 +1366,7 @@ impl panel::Guest for Print {
             reviewed_button(&mut items, "pause", "Pause", p["state"] == "printing");
             reviewed_button(&mut items, "resume", "Resume", p["state"] == "paused");
             // Stop ends whatever job is live, including one started outside Print.
-            reviewed_button(&mut items, "stop", "Stop", busy(p));
+            reviewed_button(&mut items, "stop", "Stop", busy(p) || unknown_state(p));
             reviewed_button(
                 &mut items,
                 "cancel",
@@ -1714,6 +1732,124 @@ mod tests {
                 REPLIES.with(|v| assert!(v.borrow().is_empty()));
                 PANEL_MOCK.with(|v| *v.borrow_mut() = false);
             }
+        }
+    }
+
+    #[test]
+    fn not_sent_start_and_clear_refusals_say_nothing_happened() {
+        for entry in ["print", "clear", "dispatch"] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            let mut params =
+                json!({"printer": "bench", "confirmation": "token", "summary": "Review"});
+            if entry != "clear" {
+                params["job"] = json!("job");
+            }
+            if entry == "dispatch" {
+                params["queue"] = json!("entry");
+            }
+            let mut challenge = params.clone();
+            challenge["id"] = json!("token");
+            challenge["expires_at"] = json!(now() + 600);
+            save(&challenge_key(entry, &params), &challenge).unwrap();
+            REPLIES.with(|v| {
+                v.borrow_mut().push_back(reply(
+                    503,
+                    br#"{"error":"Service unavailable.","sent":false}"#,
+                ))
+            });
+            // machine() posts to the path the shared mock expects.
+            let error = machine("/api/v1/printers/bench/pause", entry, &params);
+            assert_eq!(
+                message(error.unwrap_err()),
+                "Service unavailable. Nothing happened at the printer."
+            );
+            assert!(load(&challenge_key(entry, &params)).is_null());
+            assert_eq!(load("review_pending")["entry"], entry);
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+        }
+    }
+
+    #[test]
+    fn unknown_status_word_is_shown_as_text_and_keeps_stop_available() {
+        use panel::Guest;
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("printer", &json!("bench")).unwrap();
+        save(
+            "printers",
+            &json!([{"id": "bench", "name": "Bench", "state": "homing", "extra": 1}]),
+        )
+        .unwrap();
+        let items = Print::render();
+        assert!(items.iter().any(|item| matches!(item,
+            panel::Item::Status(s) if s.lines == ["Bench", "homing"]
+                && matches!(s.state, panel::WidgetState::Attention))));
+        assert!(items.iter().any(|item| matches!(item,
+            panel::Item::Text(t) if t.text == "Bench: homing")));
+        for item in &items {
+            if let panel::Item::Button(b) = item
+                && ["print", "pause", "resume", "stop"].contains(&b.id.as_str())
+            {
+                assert_eq!(b.enabled, b.id == "stop", "{}", b.id);
+            }
+        }
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn unreadable_review_reply_keeps_stop_enabled() {
+        for (entry, enabled) in [("stop", true), ("pause", false)] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+            save("printers", &json!([{"id": "bench", "state": "printing"}])).unwrap();
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(200, b"{")));
+            let mut items = vec![];
+            let params = json!({"printer": "bench"});
+            reviewed_button_params(&mut items, entry, entry, "Label", true, &params);
+            assert!(items.iter().any(|item| matches!(item,
+                panel::Item::Button(b) if b.id == entry && b.enabled == enabled)));
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+        }
+    }
+
+    #[test]
+    fn queue_reservation_warning_needs_a_start_attempt() {
+        use panel::Guest;
+        for (attempted, expected) in [(true, true), (false, false)] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+            save("printer", &json!("bench")).unwrap();
+            save("printers", &json!([{"id": "bench", "state": "idle"}])).unwrap();
+            let entries = json!([{"id": "entry", "job": "job", "target": "any",
+                "attempted": attempted, "reason": "Nothing was sent."}]);
+            // Overview queue and proposals, then the queue section's own reads and job name.
+            for value in [
+                json!([]),
+                json!([]),
+                entries,
+                json!([]),
+                json!({"name": "Part"}),
+            ] {
+                REPLIES.with(|v| {
+                    v.borrow_mut()
+                        .push_back(reply(200, value.to_string().as_bytes()))
+                });
+            }
+            let items = Print::render();
+            assert!(items.iter().any(|item| matches!(item,
+                panel::Item::Text(t) if t.text == "Nothing was sent.")));
+            assert_eq!(
+                items.iter().any(|item| matches!(item,
+                    panel::Item::Text(t) if t.text.contains("still reserves its printer"))),
+                expected
+            );
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
         }
     }
 
