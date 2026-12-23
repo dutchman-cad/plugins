@@ -167,6 +167,12 @@ fn checked_upload(status: u16, value: Value) -> Result<Value, E> {
 }
 
 fn printers() -> Result<Value, E> {
+    let result = read_printers();
+    // While true, the saved states may be old, so Stop stays offered whatever they say.
+    let _ = save("stale", &json!(result.is_err()));
+    result
+}
+fn read_printers() -> Result<Value, E> {
     let value = api("/api/v1/printers", false, false)?;
     if !value.is_array() {
         return Err(invalid(
@@ -309,10 +315,13 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     // used. Without this, a Stop reviewed before a Pause went through is refused once.
     forget_reviews()?;
     save("review_pending", &Value::Null)?;
-    let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))
-        .map_err(|e| no_reply(e, NO_ACTION_REPLY))?;
-    let not_sent =
-        value["sent"] == false && matches!(entry, "stop" | "cancel" | "pause" | "resume");
+    let (status, value) =
+        request(path, true, false, Some(&json!({"confirmation":id}))).map_err(|e| {
+            // A Start may have gone out: the saved "idle" no longer says nothing is printing.
+            let _ = save("stale", &json!(true));
+            no_reply(e, NO_ACTION_REPLY)
+        })?;
+    let not_sent = value["sent"] == false;
     if not_sent || status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
@@ -523,6 +532,13 @@ fn busy(p: &Value) -> bool {
         Some("printing" | "paused" | "attention")
     )
 }
+/// A status word this panel does not know. It may hide a live job, so Stop stays offered.
+fn unknown_state(p: &Value) -> bool {
+    !matches!(
+        p["state"].as_str(),
+        Some("idle" | "printing" | "paused" | "attention" | "busy" | "offline" | "error")
+    )
+}
 fn short(s: &str) -> String {
     let value: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
     if value.is_empty() {
@@ -578,6 +594,24 @@ fn reviewed_button(items: &mut Vec<panel::Item>, entry: &str, label: &str, enabl
         return;
     }
     reviewed_button_params(items, entry, entry, label, enabled, &action_params(entry));
+}
+/// With old status, Stop is offered without asking for a review first: that request could
+/// hang on every redraw. A press asks for it.
+fn stop_button(items: &mut Vec<panel::Item>, p: &Value) {
+    let stale = load("stale") == true;
+    let params = action_params("stop");
+    if stale
+        && supports(p, "stop")
+        && !challenge_matches(&load(&challenge_key("stop", &params)), &params)
+    {
+        items.push(text(
+            "This status may be old. Press Stop to ask the print service. To stop a print now, use the printer's own controls."
+                .into(),
+        ));
+        items.push(button("stop", "Stop", true));
+    } else {
+        reviewed_button(items, "stop", "Stop", busy(p) || unknown_state(p) || stale);
+    }
 }
 fn reviewed_button_params(
     items: &mut Vec<panel::Item>,
@@ -787,6 +821,75 @@ fn history_line(record: &Value) -> String {
         time,
         duration
     )
+}
+/// How far back the totals under the print history reach.
+const TOTALS_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Seconds since 1970 as an RFC 3339 UTC timestamp.
+fn rfc3339(secs: u64) -> String {
+    let days = secs / 86400 + 719468;
+    let (era, doe) = (days / 146097, days % 146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs % 86400 / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+/// One line from a history summary. Numbers the service did not send are left out.
+fn totals_line(summary: &Value) -> Option<String> {
+    let total = &summary["total"];
+    let jobs = total["jobs"].as_u64();
+    if jobs == Some(0) {
+        return Some("No jobs in the last 30 days.".into());
+    }
+    let count = |key: &str| total[key].as_u64().unwrap_or(0);
+    let mut parts = vec![];
+    for (key, noun) in [
+        ("done", "finished job"),
+        ("stopped", "stopped job"),
+        ("cancelled", "cancelled job"),
+        ("failed", "failed job"),
+    ] {
+        if count(key) > 0 {
+            parts.push(plural(count(key), noun));
+        }
+    }
+    let unknown = count("ended").saturating_add(count("unresolved_after_restart"));
+    if unknown > 0 {
+        parts.push(format!(
+            "{} with an unknown outcome",
+            plural(unknown, "job")
+        ));
+    }
+    let timed = count("timed_jobs");
+    if let Some(seconds) = total["total_seconds"].as_u64().filter(|_| timed > 0) {
+        let mut time = format!("print time {}", estimate_text(&json!({"seconds": seconds})));
+        if let Some(jobs) = jobs.filter(|jobs| timed < *jobs) {
+            time.push_str(&format!(" (timed for {timed} of {})", plural(jobs, "job")));
+        }
+        parts.push(time);
+    }
+    (!parts.is_empty()).then(|| format!("Last 30 days: {}", parts.join(", ")))
+}
+/// Reads the chosen printer's totals when asked. Any failure just leaves them hidden.
+fn load_totals() {
+    let printer = load("printer");
+    let line = printer.as_str().and_then(|id| {
+        let since = rfc3339(now().saturating_sub(TOTALS_SECONDS));
+        let path = format!(
+            "/api/v1/history/summary?printer={}&since={}",
+            encode(id),
+            encode(&since)
+        );
+        totals_line(&api(&path, false, false).ok()?)
+    });
+    let _ = save("totals", &json!({"printer": printer, "line": line}));
 }
 /// Most reads of a printer check shown on the panel.
 const CHECK_READS: usize = 20;
@@ -1043,7 +1146,8 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
             {
                 items.push(text(reason.chars().take(1024).collect()));
             }
-            if entry["attempted"] == true || entry["reason"].is_string() {
+            // A reason alone is not a reservation: a Start that was not sent leaves one.
+            if entry["attempted"] == true {
                 items.push(text("This queued job still reserves its printer after a start attempt. Check the job and printer before removing it.".into()));
             }
             items.push(button(&format!("remove:{id}"), "Remove from queue", true));
@@ -1106,10 +1210,23 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
             }
             Err(error) => items.push(text(message(error))),
         }
+        // Only a press reads the totals: a slow reply must not hold up opening or polling.
+        items.push(button("history-totals", "Show 30-day totals", true));
+        let totals = load("totals");
+        if totals["printer"] == printer
+            && let Some(line) = totals["line"].as_str()
+        {
+            items.push(text(line.into()));
+        }
     }
 }
 impl panel::Guest for Print {
     fn handle(event: panel::Event) -> Result<(), E> {
+        if matches!(event, panel::Event::Opened) {
+            // Totals from an earlier visit would be out of date.
+            let _ = save("totals", &Value::Null);
+        }
+        let totals_only = matches!(&event, panel::Event::Action(a) if a.id == "history-totals");
         let result = match event {
             panel::Event::Opened | panel::Event::Refresh => printers().map(|_| ()),
             panel::Event::Action(action) => (|| {
@@ -1129,7 +1246,10 @@ impl panel::Guest for Print {
                         _ => {}
                     }
                 }
-                if action.id == "farm-prev" || action.id == "farm-next" {
+                if action.id == "history-totals" {
+                    load_totals();
+                    Ok(())
+                } else if action.id == "farm-prev" || action.id == "farm-next" {
                     let page = load("farm_page").as_u64().unwrap_or(0);
                     save(
                         "farm_page",
@@ -1243,6 +1363,10 @@ impl panel::Guest for Print {
             },
             _ => Ok(()),
         };
+        // Reading totals leaves an earlier error message on the panel.
+        if totals_only && result.is_ok() {
+            return Ok(());
+        }
         save(
             "error",
             &result
@@ -1291,6 +1415,16 @@ impl panel::Guest for Print {
                 } else {
                     panel::WidgetState::Busy
                 },
+            )
+        } else if let Some(p) = fleet.iter().find(|p| unknown_state(p)) {
+            // Not "idle": the panel cannot tell what this printer is doing.
+            (
+                vec![
+                    short(p["name"].as_str().unwrap_or("Printer")),
+                    short(p["state"].as_str().unwrap_or("unknown")),
+                ],
+                None,
+                panel::WidgetState::Attention,
             )
         } else {
             (
@@ -1382,7 +1516,7 @@ impl panel::Guest for Print {
             reviewed_button(&mut items, "pause", "Pause", p["state"] == "printing");
             reviewed_button(&mut items, "resume", "Resume", p["state"] == "paused");
             // Stop ends whatever job is live, including one started outside Print.
-            reviewed_button(&mut items, "stop", "Stop", busy(p));
+            stop_button(&mut items, p);
             reviewed_button(
                 &mut items,
                 "cancel",
@@ -1752,6 +1886,248 @@ mod tests {
     }
 
     #[test]
+    fn not_sent_start_and_clear_refusals_say_nothing_happened() {
+        for entry in ["print", "clear", "dispatch"] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            let mut params =
+                json!({"printer": "bench", "confirmation": "token", "summary": "Review"});
+            if entry != "clear" {
+                params["job"] = json!("job");
+            }
+            if entry == "dispatch" {
+                params["queue"] = json!("entry");
+            }
+            let mut challenge = params.clone();
+            challenge["id"] = json!("token");
+            challenge["expires_at"] = json!(now() + 600);
+            save(&challenge_key(entry, &params), &challenge).unwrap();
+            REPLIES.with(|v| {
+                v.borrow_mut().push_back(reply(
+                    503,
+                    br#"{"error":"Service unavailable.","sent":false}"#,
+                ))
+            });
+            // machine() posts to the path the shared mock expects.
+            let error = machine("/api/v1/printers/bench/pause", entry, &params);
+            assert_eq!(
+                message(error.unwrap_err()),
+                "Service unavailable. Nothing happened at the printer."
+            );
+            assert!(load(&challenge_key(entry, &params)).is_null());
+            assert_eq!(load("review_pending")["entry"], entry);
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+        }
+    }
+
+    #[test]
+    fn unknown_status_word_is_shown_as_text_and_keeps_stop_available() {
+        use panel::Guest;
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("printer", &json!("bench")).unwrap();
+        save(
+            "printers",
+            &json!([{"id": "bench", "name": "Bench", "state": "homing", "extra": 1}]),
+        )
+        .unwrap();
+        let items = Print::render();
+        assert!(items.iter().any(|item| matches!(item,
+            panel::Item::Status(s) if s.lines == ["Bench", "homing"]
+                && matches!(s.state, panel::WidgetState::Attention))));
+        assert!(items.iter().any(|item| matches!(item,
+            panel::Item::Text(t) if t.text == "Bench: homing")));
+        for item in &items {
+            if let panel::Item::Button(b) = item
+                && ["print", "pause", "resume", "stop"].contains(&b.id.as_str())
+            {
+                assert_eq!(b.enabled, b.id == "stop", "{}", b.id);
+            }
+        }
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    fn press(id: &str) {
+        use panel::Guest;
+        Print::handle(panel::Event::Action(panel::Action {
+            id: id.into(),
+            inputs: vec![],
+            camera: None,
+        }))
+        .unwrap();
+    }
+
+    /// Presses the totals button with one reply, then renders: the totals lines shown.
+    fn totals_after(answer: Result<net::Response, E>) -> Vec<String> {
+        use panel::Guest;
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("printer", &json!("bench")).unwrap();
+        save("printers", &json!([{"id": "bench", "state": "printing"}])).unwrap();
+        save("error", &json!("Earlier error.")).unwrap();
+        REPLIES.with(|v| v.borrow_mut().push_back(answer));
+        press("history-totals");
+        REQUESTS.with(|v| {
+            let requests = v.borrow();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0].starts_with(
+                    "local:dutchman-print/api/v1/history/summary?printer=bench&since="
+                )
+            );
+        });
+        assert_eq!(load("error"), "Earlier error.");
+        // The mock panics if rendering asks for the summary again.
+        let items = Print::render();
+        assert!(items.iter().any(|item| matches!(item,
+            panel::Item::Button(b) if b.id == "stop" && b.enabled)));
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                panel::Item::Text(t)
+                    if t.text.starts_with("Last 30 days") || t.text.starts_with("No jobs in") =>
+                {
+                    Some(t.text)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn totals_show_only_what_the_service_sent_and_keep_stop_available() {
+        for (body, expected) in [
+            (
+                json!({"total": {"jobs": 9, "done": 4, "stopped": 2, "cancelled": 0,
+                    "failed": 2, "ended": 1, "unresolved_after_restart": 0,
+                    "timed_jobs": 9, "total_seconds": 7500}}),
+                Some(
+                    "Last 30 days: 4 finished jobs, 2 stopped jobs, 2 failed jobs, 1 job with an unknown outcome, print time 2 h 5 min",
+                ),
+            ),
+            (
+                json!({"total": {"jobs": 0, "done": 0, "timed_jobs": 0, "total_seconds": 0}}),
+                Some("No jobs in the last 30 days."),
+            ),
+            (
+                json!({"total": {"jobs": 1, "done": 1, "timed_jobs": 1, "total_seconds": 60}}),
+                Some("Last 30 days: 1 finished job, print time 1 min"),
+            ),
+            (
+                json!({"total": {"failed": 1, "total_seconds": 0}}),
+                Some("Last 30 days: 1 failed job"),
+            ),
+            (
+                json!({"total": {"jobs": 3, "done": 0, "ended": 1,
+                    "unresolved_after_restart": 2, "timed_jobs": 1, "total_seconds": 30}}),
+                Some(
+                    "Last 30 days: 3 jobs with an unknown outcome, print time 30 s (timed for 1 of 3 jobs)",
+                ),
+            ),
+            (json!({"total": {}}), None),
+            (json!([]), None),
+        ] {
+            let shown = totals_after(reply(200, body.to_string().as_bytes()));
+            assert_eq!(shown, expected.into_iter().collect::<Vec<_>>(), "{body}");
+        }
+    }
+
+    #[test]
+    fn unavailable_totals_stay_hidden_and_keep_stop_available() {
+        for answer in [
+            reply(404, b""),
+            reply(500, br#"{"error": "History storage failed."}"#),
+            reply(200, b"{"),
+            Err(E::Failed("timed out".into())),
+        ] {
+            assert!(totals_after(answer).is_empty());
+        }
+    }
+
+    #[test]
+    fn opening_and_polling_do_not_read_totals() {
+        use panel::Guest;
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("totals", &json!({"printer": "bench", "line": "Old totals"})).unwrap();
+        for event in [panel::Event::Opened, panel::Event::Refresh] {
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(200, b"[]")));
+            Print::handle(event).unwrap();
+        }
+        REQUESTS.with(|v| assert!(v.borrow().iter().all(|url| !url.contains("summary"))));
+        assert!(load("totals").is_null());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn since_timestamps_are_rfc_3339() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn unreadable_review_reply_keeps_stop_enabled() {
+        for (entry, enabled) in [("stop", true), ("pause", false)] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+            save("printers", &json!([{"id": "bench", "state": "printing"}])).unwrap();
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(200, b"{")));
+            let mut items = vec![];
+            let params = json!({"printer": "bench"});
+            reviewed_button_params(&mut items, entry, entry, "Label", true, &params);
+            assert!(items.iter().any(|item| matches!(item,
+                panel::Item::Button(b) if b.id == entry && b.enabled == enabled)));
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+        }
+    }
+
+    #[test]
+    fn queue_reservation_warning_needs_a_start_attempt() {
+        use panel::Guest;
+        for (attempted, expected) in [(true, true), (false, false)] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().clear());
+            PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+            save("printer", &json!("bench")).unwrap();
+            save("printers", &json!([{"id": "bench", "state": "idle"}])).unwrap();
+            let entries = json!([{"id": "entry", "job": "job", "target": "any",
+                "attempted": attempted, "reason": "Nothing was sent."}]);
+            // Overview queue and proposals, then the queue section's own reads and job name.
+            for value in [
+                json!([]),
+                json!([]),
+                entries,
+                json!([]),
+                json!({"name": "Part"}),
+            ] {
+                REPLIES.with(|v| {
+                    v.borrow_mut()
+                        .push_back(reply(200, value.to_string().as_bytes()))
+                });
+            }
+            let items = Print::render();
+            assert!(items.iter().any(|item| matches!(item,
+                panel::Item::Text(t) if t.text == "Nothing was sent.")));
+            assert_eq!(
+                items.iter().any(|item| matches!(item,
+                    panel::Item::Text(t) if t.text.contains("still reserves its printer"))),
+                expected
+            );
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+        }
+    }
+
+    #[test]
     fn deadline_refusals_refresh_status_and_require_a_new_stop_or_cancel_review() {
         use panel::Guest;
         const REFUSAL: &str = "Nothing was sent because the printer could not take it within four seconds. Read fresh status and confirm again.";
@@ -2037,6 +2413,53 @@ mod tests {
             );
             PANEL_MOCK.with(|v| *v.borrow_mut() = false);
         }
+    }
+    #[test]
+    fn an_unanswered_start_keeps_stop_offered_until_a_fresh_status() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        let idle = json!({"id": "bench", "name": "Bench", "state": "idle"});
+        save("printers", &json!([idle])).unwrap();
+        save("printer", &json!("bench")).unwrap();
+        let stop = || {
+            let mut items = vec![];
+            stop_button(&mut items, &idle);
+            REPLIES.with(|v| assert!(v.borrow().is_empty()));
+            items.iter().any(|item| {
+                matches!(item,
+                panel::Item::Button(b) if b.id == "stop" && b.enabled)
+            })
+        };
+        assert!(!stop());
+        let params =
+            json!({"printer": "bench", "job": "job", "confirmation": "token", "summary": "Start"});
+        let mut challenge = params.clone();
+        challenge["id"] = json!("token");
+        challenge["expires_at"] = json!(now() + 600);
+        save(&challenge_key("print", &params), &challenge).unwrap();
+        REPLIES.with(|v| {
+            v.borrow_mut()
+                .push_back(Err(E::Failed("Local service request failed".into())))
+        });
+        // machine() posts to the path the shared mock expects.
+        let error = machine("/api/v1/printers/bench/pause", "print", &params).unwrap_err();
+        assert_eq!(message(error), NO_ACTION_REPLY);
+        assert!(stop());
+        // A failed read keeps it offered; a good one that says idle takes it back.
+        REPLIES.with(|v| {
+            v.borrow_mut()
+                .push_back(Err(E::Failed("Local service request failed".into())))
+        });
+        assert!(printers().is_err());
+        assert!(stop());
+        REPLIES.with(|v| {
+            v.borrow_mut()
+                .push_back(reply(200, json!([idle]).to_string().as_bytes()))
+        });
+        printers().unwrap();
+        assert!(!stop());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
     }
     #[test]
     fn widget_does_not_call_an_offline_printer_idle() {
