@@ -93,14 +93,13 @@ class Release(unittest.TestCase):
             release.draft(version, self.root)
         self.assertEqual(self.created(), [])
 
-    def test_a_tag_is_the_package_version_or_a_candidate_of_it(self):
+    def test_a_tag_is_exactly_the_package_version(self):
         self.assertEqual(release.release_version("0.1.0", "refs/tags/v0.1.0"), "0.1.0")
-        self.assertEqual(release.release_version("0.1.0", "refs/tags/v0.1.0-rc.12"), "0.1.0-rc.12")
         self.assertEqual(release.release_version("0.1.0-rc.1", "refs/tags/v0.1.0-rc.1"), "0.1.0-rc.1")
         self.assertEqual(release.release_version("0.1.0", "refs/heads/main"), "0.1.0")
 
     def test_tag_and_version_differ(self):
-        for package, tag in (("0.1.0", "v0.2.0"), ("0.1.0", "v0.2.0-rc.1"),
+        for package, tag in (("0.1.0", "v0.2.0"), ("0.1.0", "v0.1.0-rc.1"),
                              ("0.1.0-rc.1", "v0.1.0-rc.2"), ("0.1.0-rc.1", "v0.1.0")):
             with self.subTest(tag=tag), self.assertRaisesRegex(release.Refused, "does not match"):
                 release.release_version(package, f"refs/tags/{tag}")
@@ -201,6 +200,9 @@ class Release(unittest.TestCase):
         text = (REPO / ".github/workflows/release.yml").read_text()
         for action in re.findall(r"uses: (\S+)", text):
             self.assertRegex(action, r"@[0-9a-f]{40}$")
+        # Print builds from its own checkout, so its program must be sent to this folder.
+        binaries = text.split("\n  binaries:\n")[1].split("\n  draft-release:\n")[0]
+        self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/plugins/target", binaries)
         self.assertEqual(text.count("contents: write"), 1)
         self.assertIn("contents: write", text.split("\n  draft-release:\n")[1])
         self.assertNotIn("gh release", text)

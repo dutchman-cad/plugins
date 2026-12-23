@@ -111,9 +111,8 @@ contents as CI's) and a `.sha256` file for each. It never creates a tag, publish
 or marks one as latest.
 
 1. Pick a commit on `main` whose CI run is completely green.
-2. Tag it `vX.Y.Z-rc.N` (a candidate, `N` from 1) or `vX.Y.Z`, where `X.Y.Z` is the version in
-   `Cargo.toml`, and push the tag. A candidate's draft is marked as a pre-release. The
-   programs report the `Cargo.toml` version, so a candidate's programs report `X.Y.Z`.
+2. Tag it with `v` and the exact version in `Cargo.toml`, `X.Y.Z` or `X.Y.Z-rc.N` for a
+   candidate (`N` from 1), and push the tag. A candidate's draft is marked as a pre-release.
 3. Try the draft's packages, and check the license files they carry, before publishing it on
    GitHub.
 

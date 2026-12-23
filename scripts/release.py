@@ -40,9 +40,9 @@ def release_version(package: str, ref: str) -> str:
     version = tag.removeprefix("v")
     if not tag.startswith("v") or not re.fullmatch(VERSION, version):
         raise Refused(f"Tag {tag!r} is not supported yet. Tag vX.Y.Z, or vX.Y.Z-rc.N with N from 1.")
-    if version != package and version.split("-rc.")[0] != package:
-        raise Refused(f"Tag {tag} does not match version {package} in Cargo.toml. Tag v{package} "
-                      "or a candidate of it, or change the version on main and tag that commit.")
+    if version != package:
+        raise Refused(f"Tag {tag} does not match version {package} in Cargo.toml. Tag v{package}, "
+                      "or change the version on main and tag that commit.")
     return version
 
 

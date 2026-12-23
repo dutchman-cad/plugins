@@ -111,6 +111,9 @@ jobs:
             python: python
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/plugins/target
+      TMPDIR: ${{ github.workspace }}/plugins/.build-tmp
     defaults:
       run:
         shell: bash
