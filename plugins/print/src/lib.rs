@@ -2209,7 +2209,7 @@ mod tests {
                     outcome: Err(error),
                 }))
                 .unwrap();
-                assert_eq!(load("error"), expected);
+                assert_eq!(load("error"), REFUSAL);
                 assert_eq!(load(&challenge_key(entry, &params))["id"], "fresh");
                 REQUESTS.with(|v| {
                     assert!(
@@ -2242,6 +2242,10 @@ mod tests {
             let mut challenge = params.clone();
             challenge["id"] = json!("token");
             challenge["expires_at"] = json!(now() + 600);
+            // As review() does: a dispatch review is listed so that it can be dropped.
+            if entry == "dispatch" {
+                remember_dispatch(&challenge_key(entry, &params)).unwrap();
+            }
             save(&challenge_key(entry, &params), &challenge).unwrap();
             REPLIES.with(|v| {
                 v.borrow_mut().push_back(reply(
@@ -2673,6 +2677,10 @@ mod tests {
                 let mut challenge = params.clone();
                 challenge["id"] = json!("old");
                 challenge["expires_at"] = json!(now() + 600);
+                // As review() does: a dispatch review is listed so that it can be dropped.
+                if entry == "dispatch" {
+                    remember_dispatch(&challenge_key(entry, &params)).unwrap();
+                }
                 save(&challenge_key(entry, &params), &challenge).unwrap();
                 let failed = match failure {
                     "409" => reply(409, br#"{"error":"Review again."}"#),
@@ -2863,7 +2871,10 @@ mod tests {
             challenge_key("print", &params)
         );
         // Entry ids such as "entry/one" never reach a store key.
-        assert_eq!(challenge_key("dispatch", &params), "challenge_dispatch");
+        assert_eq!(
+            challenge_key("dispatch", &params),
+            "challenge_dispatch_656e7472792f6f6e65"
+        );
     }
 
     #[test]
@@ -3491,6 +3502,7 @@ mod tests {
 
     #[test]
     fn a_slow_call_draws_without_asking_and_offers_stop() {
+        use panel::Guest;
         fresh_panel();
         save("started", &json!(now() - DRAW_SECONDS - 1)).unwrap();
         HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
@@ -3524,6 +3536,7 @@ mod tests {
 
     #[test]
     fn nothing_is_started_from_an_old_status() {
+        use panel::Guest;
         fresh_panel();
         HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
         EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
@@ -3614,6 +3627,7 @@ mod tests {
 
     #[test]
     fn a_stop_never_moves_to_another_printer_silently() {
+        use panel::Guest;
         fresh_panel();
         HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
         refresh();
@@ -3639,6 +3653,7 @@ mod tests {
 
     #[test]
     fn unavailable_totals_say_why() {
+        use panel::Guest;
         for (reply_sent, expected) in [
             (
                 reply(500, br#"{"error": "History storage failed."}"#),
