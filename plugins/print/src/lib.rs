@@ -761,6 +761,75 @@ fn history_line(record: &Value) -> String {
         duration
     )
 }
+/// How far back the totals under the print history reach.
+const TOTALS_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Seconds since 1970 as an RFC 3339 UTC timestamp.
+fn rfc3339(secs: u64) -> String {
+    let days = secs / 86400 + 719468;
+    let (era, doe) = (days / 146097, days % 146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs % 86400 / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+/// One line from a history summary. Numbers the service did not send are left out.
+fn totals_line(summary: &Value) -> Option<String> {
+    let total = &summary["total"];
+    let jobs = total["jobs"].as_u64();
+    if jobs == Some(0) {
+        return Some("No jobs in the last 30 days.".into());
+    }
+    let count = |key: &str| total[key].as_u64().unwrap_or(0);
+    let mut parts = vec![];
+    for (key, noun) in [
+        ("done", "finished job"),
+        ("stopped", "stopped job"),
+        ("cancelled", "cancelled job"),
+        ("failed", "failed job"),
+    ] {
+        if count(key) > 0 {
+            parts.push(plural(count(key), noun));
+        }
+    }
+    let unknown = count("ended").saturating_add(count("unresolved_after_restart"));
+    if unknown > 0 {
+        parts.push(format!(
+            "{} with an unknown outcome",
+            plural(unknown, "job")
+        ));
+    }
+    let timed = count("timed_jobs");
+    if let Some(seconds) = total["total_seconds"].as_u64().filter(|_| timed > 0) {
+        let mut time = format!("print time {}", estimate_text(&json!({"seconds": seconds})));
+        if let Some(jobs) = jobs.filter(|jobs| timed < *jobs) {
+            time.push_str(&format!(" (timed for {timed} of {})", plural(jobs, "job")));
+        }
+        parts.push(time);
+    }
+    (!parts.is_empty()).then(|| format!("Last 30 days: {}", parts.join(", ")))
+}
+/// Reads the chosen printer's totals when asked. Any failure just leaves them hidden.
+fn load_totals() {
+    let printer = load("printer");
+    let line = printer.as_str().and_then(|id| {
+        let since = rfc3339(now().saturating_sub(TOTALS_SECONDS));
+        let path = format!(
+            "/api/v1/history/summary?printer={}&since={}",
+            encode(id),
+            encode(&since)
+        );
+        totals_line(&api(&path, false, false).ok()?)
+    });
+    let _ = save("totals", &json!({"printer": printer, "line": line}));
+}
 /// Most reads of a printer check shown on the panel.
 const CHECK_READS: usize = 20;
 /// The nozzle and bed temperatures in a printer status, as Print reports them.
@@ -1080,10 +1149,23 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
             }
             Err(error) => items.push(text(message(error))),
         }
+        // Only a press reads the totals: a slow reply must not hold up opening or polling.
+        items.push(button("history-totals", "Show 30-day totals", true));
+        let totals = load("totals");
+        if totals["printer"] == printer
+            && let Some(line) = totals["line"].as_str()
+        {
+            items.push(text(line.into()));
+        }
     }
 }
 impl panel::Guest for Print {
     fn handle(event: panel::Event) -> Result<(), E> {
+        if matches!(event, panel::Event::Opened) {
+            // Totals from an earlier visit would be out of date.
+            let _ = save("totals", &Value::Null);
+        }
+        let totals_only = matches!(&event, panel::Event::Action(a) if a.id == "history-totals");
         let result = match event {
             panel::Event::Opened | panel::Event::Refresh => printers().map(|_| ()),
             panel::Event::Action(action) => (|| {
@@ -1103,7 +1185,10 @@ impl panel::Guest for Print {
                         _ => {}
                     }
                 }
-                if action.id == "farm-prev" || action.id == "farm-next" {
+                if action.id == "history-totals" {
+                    load_totals();
+                    Ok(())
+                } else if action.id == "farm-prev" || action.id == "farm-next" {
                     let page = load("farm_page").as_u64().unwrap_or(0);
                     save(
                         "farm_page",
@@ -1217,6 +1302,10 @@ impl panel::Guest for Print {
             },
             _ => Ok(()),
         };
+        // Reading totals leaves an earlier error message on the panel.
+        if totals_only && result.is_ok() {
+            return Ok(());
+        }
         save(
             "error",
             &result
@@ -1796,6 +1885,130 @@ mod tests {
             }
         }
         PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    fn press(id: &str) {
+        use panel::Guest;
+        Print::handle(panel::Event::Action(panel::Action {
+            id: id.into(),
+            inputs: vec![],
+            camera: None,
+        }))
+        .unwrap();
+    }
+
+    /// Presses the totals button with one reply, then renders: the totals lines shown.
+    fn totals_after(answer: Result<net::Response, E>) -> Vec<String> {
+        use panel::Guest;
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("printer", &json!("bench")).unwrap();
+        save("printers", &json!([{"id": "bench", "state": "printing"}])).unwrap();
+        save("error", &json!("Earlier error.")).unwrap();
+        REPLIES.with(|v| v.borrow_mut().push_back(answer));
+        press("history-totals");
+        REQUESTS.with(|v| {
+            let requests = v.borrow();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0].starts_with(
+                    "local:dutchman-print/api/v1/history/summary?printer=bench&since="
+                )
+            );
+        });
+        assert_eq!(load("error"), "Earlier error.");
+        // The mock panics if rendering asks for the summary again.
+        let items = Print::render();
+        assert!(items.iter().any(|item| matches!(item,
+            panel::Item::Button(b) if b.id == "stop" && b.enabled)));
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                panel::Item::Text(t)
+                    if t.text.starts_with("Last 30 days") || t.text.starts_with("No jobs in") =>
+                {
+                    Some(t.text)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn totals_show_only_what_the_service_sent_and_keep_stop_available() {
+        for (body, expected) in [
+            (
+                json!({"total": {"jobs": 9, "done": 4, "stopped": 2, "cancelled": 0,
+                    "failed": 2, "ended": 1, "unresolved_after_restart": 0,
+                    "timed_jobs": 9, "total_seconds": 7500}}),
+                Some(
+                    "Last 30 days: 4 finished jobs, 2 stopped jobs, 2 failed jobs, 1 job with an unknown outcome, print time 2 h 5 min",
+                ),
+            ),
+            (
+                json!({"total": {"jobs": 0, "done": 0, "timed_jobs": 0, "total_seconds": 0}}),
+                Some("No jobs in the last 30 days."),
+            ),
+            (
+                json!({"total": {"jobs": 1, "done": 1, "timed_jobs": 1, "total_seconds": 60}}),
+                Some("Last 30 days: 1 finished job, print time 1 min"),
+            ),
+            (
+                json!({"total": {"failed": 1, "total_seconds": 0}}),
+                Some("Last 30 days: 1 failed job"),
+            ),
+            (
+                json!({"total": {"jobs": 3, "done": 0, "ended": 1,
+                    "unresolved_after_restart": 2, "timed_jobs": 1, "total_seconds": 30}}),
+                Some(
+                    "Last 30 days: 3 jobs with an unknown outcome, print time 30 s (timed for 1 of 3 jobs)",
+                ),
+            ),
+            (json!({"total": {}}), None),
+            (json!([]), None),
+        ] {
+            let shown = totals_after(reply(200, body.to_string().as_bytes()));
+            assert_eq!(shown, expected.into_iter().collect::<Vec<_>>(), "{body}");
+        }
+    }
+
+    #[test]
+    fn unavailable_totals_stay_hidden_and_keep_stop_available() {
+        for answer in [
+            reply(404, b""),
+            reply(500, br#"{"error": "History storage failed."}"#),
+            reply(200, b"{"),
+            Err(E::Failed("timed out".into())),
+        ] {
+            assert!(totals_after(answer).is_empty());
+        }
+    }
+
+    #[test]
+    fn opening_and_polling_do_not_read_totals() {
+        use panel::Guest;
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("totals", &json!({"printer": "bench", "line": "Old totals"})).unwrap();
+        for event in [panel::Event::Opened, panel::Event::Refresh] {
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(200, b"[]")));
+            Print::handle(event).unwrap();
+        }
+        REQUESTS.with(|v| assert!(v.borrow().iter().all(|url| !url.contains("summary"))));
+        assert!(load("totals").is_null());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn since_timestamps_are_rfc_3339() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
     }
 
     #[test]

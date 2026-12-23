@@ -251,6 +251,11 @@ The queue is paged in groups of 20. Recent prints shows the selected printer's
 newest five history records with job name, outcome, ended time and duration (including
 bed-clear audit records, whose duration is unknown).
 
+**Show 30-day totals**, under Recent prints, adds one line for the selected printer:
+finished, stopped, cancelled, failed and unknown-outcome jobs, and print time. It is read
+only when you press the button. Numbers the service does not send are left out, and the line
+stays hidden if the service cannot provide it. Filament totals are not supported yet.
+
 The read entries `queue`, `queue-add` (`job`, `target`), `queue-remove` (`queue`) and
 `queue-move` (`queue`, zero-based `position`) also expose queue management.
 For dispatch, call `review` with `action: "dispatch"`, `queue` and the proposed `printer`.
