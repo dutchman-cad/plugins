@@ -36,8 +36,24 @@ fn encode(s: &str) -> String {
 fn api(path: &str, post: bool, mesh: bool) -> Result<Value, E> {
     api_body(path, post, mesh, None)
 }
+const NO_REPLY: &str =
+    "The print service did not answer. Check that it is running; printer status here may be old.";
+const NO_ACTION_REPLY: &str = "The print service did not answer, so this command may or may not have reached the printer. Check the printer before another action. To stop a print now, use the printer's own controls.";
+/// Replaces the host's two transport failures; every other error already says more.
+fn no_reply(error: E, text: &str) -> E {
+    let unanswered = match &error {
+        E::Failed(s) => s == "Local service request failed",
+        E::Limit(s) => s == "Local request exceeded 20 seconds",
+        _ => false,
+    };
+    if unanswered {
+        E::Failed(text.into())
+    } else {
+        error
+    }
+}
 fn api_body(path: &str, post: bool, mesh: bool, body: Option<&Value>) -> Result<Value, E> {
-    let (status, value) = request(path, post, mesh, body)?;
+    let (status, value) = request(path, post, mesh, body).map_err(|e| no_reply(e, NO_REPLY))?;
     if mesh {
         checked_upload(status, value)
     } else {
@@ -293,7 +309,8 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     // used. Without this, a Stop reviewed before a Pause went through is refused once.
     forget_reviews()?;
     save("review_pending", &Value::Null)?;
-    let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))?;
+    let (status, value) = request(path, true, false, Some(&json!({"confirmation":id})))
+        .map_err(|e| no_reply(e, NO_ACTION_REPLY))?;
     let not_sent =
         value["sent"] == false && matches!(entry, "stop" | "cancel" | "pause" | "resume");
     if not_sent || status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
@@ -373,7 +390,8 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
             if load(&challenge_key("dispatch", params))["queue"] == params["queue"] {
                 save(&challenge_key("dispatch", params), &Value::Null)?;
             }
-            let (status, value) = request_method(&path, net::Method::Delete, false, None)?;
+            let (status, value) = request_method(&path, net::Method::Delete, false, None)
+                .map_err(|e| no_reply(e, NO_REPLY))?;
             return checked(status, value);
         }
         "queue-move" => {
@@ -576,7 +594,14 @@ fn reviewed_button_params(
                 Ok(value) => challenge = value,
                 Err(error) => {
                     items.push(text(message(error)));
-                    items.push(button(id, label, false));
+                    // Stop and Cancel stay pressable: a press asks for the review again.
+                    let retry = matches!(entry, "stop" | "cancel");
+                    if retry {
+                        items.push(text(format!(
+                            "Press {label} to ask the print service again. To stop a print now, use the printer's own controls."
+                        )));
+                    }
+                    items.push(button(id, label, retry));
                     return;
                 }
             }
@@ -627,6 +652,15 @@ fn plural(n: u64, noun: &str) -> String {
 /// The widget line when no printer is busy.
 fn idle_summary(printers: usize) -> String {
     format!("{} idle", plural(printers as u64, "printer"))
+}
+/// Counts only printers that report idle, so an offline one is not called idle.
+fn widget_summary(fleet: &[Value]) -> String {
+    let idle = fleet.iter().filter(|p| p["state"] == "idle").count();
+    if idle == fleet.len() {
+        idle_summary(idle)
+    } else {
+        format!("{idle} of {} idle", plural(fleet.len() as u64, "printer"))
+    }
 }
 /// Readable text for a slicing estimate; absent fields are omitted.
 fn estimate_text(e: &Value) -> String {
@@ -1260,7 +1294,7 @@ impl panel::Guest for Print {
             )
         } else {
             (
-                vec![idle_summary(fleet.len())],
+                vec![widget_summary(&fleet)],
                 None,
                 if fleet
                     .iter()
@@ -1970,6 +2004,53 @@ mod tests {
                 PANEL_MOCK.with(|v| *v.borrow_mut() = false);
             }
         }
+    }
+    #[test]
+    fn an_unanswered_command_says_it_may_have_reached_the_printer() {
+        for failure in [
+            E::Failed("Local service request failed".into()),
+            E::Limit("Local request exceeded 20 seconds".into()),
+        ] {
+            failed_command(Err(failure), NO_ACTION_REPLY);
+        }
+    }
+    #[test]
+    fn a_failed_review_keeps_stop_and_cancel_pressable() {
+        for (entry, pressable) in [("stop", true), ("cancel", true), ("pause", false)] {
+            VALUES.with(|v| v.borrow_mut().clear());
+            PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+            save("printers", &json!([{"id": "bench", "state": "printing"}])).unwrap();
+            save("printer", &json!("bench")).unwrap();
+            REPLIES.with(|v| {
+                v.borrow_mut()
+                    .push_back(Err(E::Failed("Local service request failed".into())))
+            });
+            let mut items = vec![];
+            reviewed_button(&mut items, entry, "Label", true);
+            assert!(
+                matches!(&items[0], panel::Item::Text(t) if t.text == NO_REPLY),
+                "{entry}"
+            );
+            assert!(
+                matches!(items.last(), Some(panel::Item::Button(b)) if b.enabled == pressable),
+                "{entry}"
+            );
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+        }
+    }
+    #[test]
+    fn widget_does_not_call_an_offline_printer_idle() {
+        let offline = json!({"state": "offline"});
+        let idle = json!({"state": "idle"});
+        assert_eq!(
+            widget_summary(std::slice::from_ref(&offline)),
+            "0 of 1 printer idle"
+        );
+        assert_eq!(
+            widget_summary(&[idle.clone(), offline]),
+            "1 of 2 printers idle"
+        );
+        assert_eq!(widget_summary(&[idle]), "1 printer idle");
     }
     #[test]
     fn start_failures_keep_stop_reachable() {

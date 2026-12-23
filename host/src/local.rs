@@ -41,6 +41,12 @@ fn denied(s: &str) -> E {
     E::Denied(s.into())
 }
 
+fn no_address(name: &str) -> String {
+    format!(
+        "No address is set for {name}. Close the panel and open it again with --local {name}=http://127.0.0.1:PORT, using the service's port."
+    )
+}
+
 pub fn origin(base: &str) -> Result<reqwest::Url, E> {
     let url = reqwest::Url::parse(base).map_err(|_| invalid("Invalid local address"))?;
     if !["http", "https"].contains(&url.scheme())
@@ -127,7 +133,7 @@ impl FetchBudget {
         let base = settings
             .addresses
             .get(name)
-            .ok_or_else(|| E::Failed(format!("Set the address of {name} in host settings")))?;
+            .ok_or_else(|| E::Failed(no_address(name)))?;
         let mut url = origin(base)?;
         // Parse the complete URL, then compare the authority rather than letting join replace it.
         let target = reqwest::Url::parse(&format!("{}/{path}", url.as_str().trim_end_matches('/')))
@@ -358,6 +364,14 @@ impl Refresh {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_address_says_how_to_set_it() {
+        assert_eq!(
+            no_address("dutchman-print"),
+            "No address is set for dutchman-print. Close the panel and open it again with --local dutchman-print=http://127.0.0.1:PORT, using the service's port."
+        );
+    }
     #[test]
     fn t29_local_ranges_and_origins() {
         for ip in [

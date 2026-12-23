@@ -82,6 +82,9 @@ name = "Workbench demo"
 model = "Example printer"
 ```
 
+On Linux and macOS, then run `chmod 600 config.toml`: the companion refuses a config file that
+other users can read.
+
 In another terminal, start the bundled companion, then open the connected panel:
 
 ```sh
@@ -92,7 +95,12 @@ In another terminal, start the bundled companion, then open the connected panel:
 On Windows use `.\dutchman-plugins.exe` in place of `./dutchman-plugins`.
 Stop the companion with Ctrl+C. This example uses only the built-in simulated
 printer. To prepare a selection, add `--selection-3mf path/to/selection.3mf` to the
-panel command. Physical actions still ask for separate terminal confirmation.
+panel command. Physical actions still ask for separate terminal confirmation. Print stays disabled
+until you have checked the bed and confirmed **Bed is clear**.
+
+The panel redraws itself every 30 seconds, or every 5 while a printer is busy, so a service you
+start later appears without reopening it. If the service stops answering, the panel shows the
+last status it had; use the printer's own controls if a print must stop.
 
 The `companion` and `solidcraft` commands find executables beside the host, then
 on `PATH`; `solidcraft` also checks standard macOS application and Windows
