@@ -37,8 +37,8 @@ fn api(path: &str, post: bool, mesh: bool) -> Result<Value, E> {
     api_body(path, post, mesh, None)
 }
 const NO_REPLY: &str =
-    "The print service did not answer. Check that it is running; printer status here may be old.";
-const NO_ACTION_REPLY: &str = "The print service did not answer, so this command may or may not have reached the printer. Check the printer before another action. To stop a print now, use the printer's own controls.";
+    "The print service did not answer. Check that it is running. Printer status here may be old.";
+const NO_ACTION_REPLY: &str = "Check the printer before you do anything else: the print service did not answer, so this command may or may not have reached it. To stop a print now, use the printer's own controls.";
 /// Replaces the host's two transport failures; every other error already says more.
 fn no_reply(error: E, text: &str) -> E {
     let unanswered = match &error {
