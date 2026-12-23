@@ -48,14 +48,40 @@ impl Lines {
             Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("Input reader stopped")),
         }
     }
+    /// Whether a line has been asked for and not yet taken.
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+    /// The line asked for, if it has already been typed.
+    pub fn arrived(&mut self) -> io::Result<Option<String>> {
+        if self.pending {
+            self.next(Duration::ZERO)
+        } else {
+            Ok(None)
+        }
+    }
+    /// Waits for the line already asked for.
+    pub fn wait(&mut self) -> io::Result<String> {
+        let line = self
+            .response
+            .recv()
+            .map_err(|_| io::Error::other("Input reader stopped"))?;
+        self.pending = false;
+        line
+    }
+}
+
+/// The terminal, for a confirmation question.
+pub fn output() -> io::Result<std::fs::File> {
+    // Windows console output handles need read access as well as write access.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(if cfg!(windows) { "CONOUT$" } else { "/dev/tty" })
 }
 
 pub fn confirm(action: &str) -> io::Result<String> {
-    // Windows console output handles need read access as well as write access.
-    let mut output = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(if cfg!(windows) { "CONOUT$" } else { "/dev/tty" })?;
+    let mut output = output()?;
     let input = std::fs::File::open(if cfg!(windows) { "CONIN$" } else { "/dev/tty" })?;
     write!(output, "Press {action}? Type y to confirm: ")?;
     output.flush()?;

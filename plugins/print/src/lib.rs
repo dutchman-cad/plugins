@@ -205,6 +205,8 @@ fn checked_upload(status: u16, value: Value) -> Result<Value, E> {
 }
 
 fn printers() -> Result<Value, E> {
+    // Set before the read too: the host may drop it to let a Stop go first.
+    let _ = save("stale", &json!(true));
     let result = read_printers();
     // While true, the saved states may be old, so Stop stays offered whatever they say.
     let _ = save("stale", &json!(result.is_err()));

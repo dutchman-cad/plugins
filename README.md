@@ -257,6 +257,12 @@ panel's status item. It refreshes every 5 seconds while a printer has a live job
 every 30 seconds otherwise.
 A printer in `attention` (waiting for a person) or `busy` (a non-print operation is
 running) shows the companion's reason under its row. Attention also marks the widget.
+A Stop or Cancel press does not wait for a slow print service to finish a refresh or a
+drawing of the panel. After two seconds the terminal host drops that work and takes the press
+next; presses typed before it are not run, and the panel says which. A request that changes
+something, such as an upload, a queue change or a Start, is never cut off: Stop waits for its
+answer, at most 20 seconds. A press that asks for a machine action goes to its confirmation
+before the panel is drawn again.
 Stop ends whatever job is live, including one started outside Print, and is the only
 action offered in attention. Stop also stays available when a printer reports a state the
 panel does not know, and when its Stop review fails; pressing it asks for a new review. Cancel withdraws a prepared job that has not started.

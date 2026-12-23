@@ -3,6 +3,7 @@ use crate::{
     local::{Confirmation, FetchBudget, Refresh, Settings},
     manifest::{MIB, Manifest},
     policy, storage,
+    waiting::Input,
 };
 use anyhow::{Context, Result, ensure};
 pub use b::exports::solidcraft::plugin::panel as panel_types;
@@ -93,6 +94,10 @@ pub struct State {
     calls: usize,
     logs: usize,
     pub queued: Vec<(String, String)>,
+    /// Set while a panel call only draws.
+    drawing: bool,
+    /// Set once the call has done something that dropping it would cut off.
+    holds: Arc<AtomicBool>,
     store_path: PathBuf,
     values: BTreeMap<String, Vec<u8>>,
     pub input: Option<std::fs::File>,
@@ -154,6 +159,8 @@ impl State {
             calls: 0,
             logs: 0,
             queued: vec![],
+            drawing: false,
+            holds: Arc::default(),
             store_path,
             values,
             input: None,
@@ -314,6 +321,11 @@ impl net::Host for State {
         if self.transaction {
             return Err(E::Denied("Network in a transaction".into()));
         }
+        // Drawing changes nothing at the service that must arrive: at most it asks for a
+        // review, which starts nothing and can be asked for again.
+        if !self.drawing && !matches!(req.method, net::Method::Get) {
+            self.holds.store(true, Ordering::SeqCst);
+        }
         tokio::time::timeout(
             Duration::from_secs(20),
             self.fetch_budget.fetch(
@@ -361,6 +373,7 @@ impl host::Host for State {
             return Err(E::Limit("At most four requested transactions".into()));
         }
         self.queued.push((entry, params));
+        self.holds.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -649,6 +662,16 @@ impl Plugin {
         Ok(())
     }
     pub async fn run(&self, entry: &str, params: &str, port: Option<u16>) -> Result<String> {
+        self.run_asking(entry, params, port, crate::terminal::confirm)
+            .await
+    }
+    async fn run_asking(
+        &self,
+        entry: &str,
+        params: &str,
+        port: Option<u16>,
+        ask: impl FnOnce(&str) -> std::io::Result<String>,
+    ) -> Result<String> {
         policy::json(params)?;
         let e = self
             .manifest
@@ -722,8 +745,7 @@ impl Plugin {
                     std::io::stdin().is_terminal(),
                     "denied: this action needs confirmation in the terminal"
                 );
-                let answer = crate::terminal::confirm(&c.action)
-                    .context("denied: confirmation terminal unavailable")?;
+                let answer = ask(&c.action).context("denied: confirmation terminal unavailable")?;
                 ensure!(answer.trim() == "y", "denied: physical action cancelled");
             }
             ensure!(
@@ -971,8 +993,10 @@ impl Plugin {
         );
         let mut refresh = Refresh::default();
         refresh.visible(true, std::time::Instant::now());
+        let mut input = Input::new()?;
         self.panel_event(
             panel_types::Event::Opened,
+            &mut input,
             port,
             &mut previous,
             &mut refresh,
@@ -982,12 +1006,13 @@ impl Plugin {
         println!(
             "Controls: number, ID or unique label; input: name=value (choice numbers start at 1). JSON events also accepted. widget/open-panel; hide/show; quit"
         );
-        let mut input = crate::terminal::Lines::new()?;
         loop {
-            if refresh.take(std::time::Instant::now()) {
+            let urgent = input.take_urgent();
+            if urgent.is_none() && refresh.take(std::time::Instant::now()) {
                 if let Err(e) = self
                     .panel_event(
                         panel_types::Event::Refresh,
+                        &mut input,
                         port,
                         &mut previous,
                         &mut refresh,
@@ -999,8 +1024,24 @@ impl Plugin {
                 }
                 continue;
             }
-            let Some(line) = input.next(Duration::from_millis(100))? else {
-                continue;
+            let (line, pressed) = match urgent {
+                Some((urgent, dropped)) => {
+                    for line in dropped {
+                        println!(
+                            "Not done: {line}. It was typed before {}. Type it again if you still want it.",
+                            urgent.id
+                        );
+                    }
+                    // After a dropped call the drawing is old and may show the button
+                    // disabled, so the press goes to the plugin by its id.
+                    let pressed = (urgent.cut && !urgent.line.trim_start().starts_with('{'))
+                        .then_some(urgent.id);
+                    (urgent.line, pressed)
+                }
+                None => match input.next(Duration::from_millis(100))? {
+                    Some(line) => (line, None),
+                    None => continue,
+                },
             };
             if line.is_empty() {
                 break;
@@ -1036,6 +1077,23 @@ impl Plugin {
                 continue;
             }
             let result = async {
+                if let Some(id) = pressed {
+                    let action = panel_types::Action {
+                        id,
+                        inputs: vec![],
+                        camera: None,
+                    };
+                    return self
+                        .panel_event(
+                            panel_types::Event::Action(action),
+                            &mut input,
+                            port,
+                            &mut previous,
+                            &mut refresh,
+                            view,
+                        )
+                        .await;
+                }
                 if !line.trim_start().starts_with('{') {
                     let action = crate::panel_text::action(&previous, &line)?;
                     if let Some(chosen) = crate::panel_text::chosen(&previous, &action.id) {
@@ -1044,6 +1102,7 @@ impl Plugin {
                     return self
                         .panel_event(
                             panel_types::Event::Action(action),
+                            &mut input,
                             port,
                             &mut previous,
                             &mut refresh,
@@ -1087,6 +1146,7 @@ impl Plugin {
                         inputs,
                         camera: None,
                     }),
+                    &mut input,
                     port,
                     &mut previous,
                     &mut refresh,
@@ -1104,15 +1164,18 @@ impl Plugin {
     async fn panel_event(
         &self,
         event: panel_types::Event,
+        input: &mut Input,
         port: Option<u16>,
         previous: &mut Vec<panel_types::Item>,
         refresh: &mut Refresh,
         view: (bool, bool),
     ) -> Result<()> {
+        let stops = self.stops(view);
         let mut store = self.store(State::new(self.manifest.clone(), port)?);
         store.data_mut().panel_call = true;
+        let holds = store.data().holds.clone();
         let l = self.linker()?;
-        let (items, queued) = tokio::time::timeout(Duration::from_secs(30), async {
+        let call = tokio::time::timeout(Duration::from_secs(30), async {
             let p = b::PanelPlugin::instantiate_async(&mut store, &self.component, &l).await?;
             p.solidcraft_plugin_panel()
                 .call_handle(&mut store, &event)
@@ -1120,29 +1183,57 @@ impl Plugin {
                 .map_err(crate::bindings::plugin_error)?;
             // Render and markers each have their own per-call counters, sharing only this successful instance.
             let queued = std::mem::take(&mut store.data_mut().queued);
+            // A machine action goes to its confirmation at once. Drawing first could wait
+            // for a slow service, and running out of time there lost the press. The panel
+            // is drawn when the action has run.
+            if queued.iter().any(|(entry, _)| self.physical(entry)) {
+                return Ok::<_, anyhow::Error>((None::<Vec<panel_types::Item>>, queued));
+            }
+            store.data_mut().drawing = true;
+            holds.store(false, Ordering::SeqCst);
             store.data_mut().reset(false);
             let mut items = p.solidcraft_plugin_panel().call_render(&mut store).await?;
             store.data_mut().reset(false);
             let markers = p.solidcraft_plugin_panel().call_markers(&mut store).await?;
             panel_valid(&mut items, &markers)?;
-            Ok::<_, anyhow::Error>((items, queued))
-        })
-        .await
-        .context("limit: panel deadline")??;
+            Ok::<_, anyhow::Error>((Some(items), queued))
+        });
+        let Some(result) = input.unless_urgent(previous, &stops, &holds, call).await else {
+            if let panel_types::Event::Action(action) = &event
+                && !store.data().drawing
+            {
+                println!(
+                    "Not finished: {}. Press it again if you still want it.",
+                    action.id
+                );
+            }
+            refresh.retry(std::time::Instant::now());
+            return Ok(());
+        };
+        let (items, queued) = result.context("limit: panel deadline")??;
         if let Some(seconds) = store.data_mut().refresh.take() {
             refresh.schedule(seconds, std::time::Instant::now());
         }
         self.record_version()?;
-        self.draw_panel(&items, view);
-        *previous = items;
+        if let Some(items) = items {
+            self.draw_panel(&items, view);
+            *previous = items;
+        }
         for (entry, params) in queued {
-            let result = self.run(&entry, &params, port).await;
+            let result = self
+                .run_asking(&entry, &params, port, |action| input.confirm(action))
+                .await;
             let outcome = result.map_err(|e| format!("{e:#}"));
+            // Said at once: the drawing that follows may be slow or be dropped.
+            if let Err(error) = &outcome {
+                eprintln!("{entry}: {error}");
+            }
             // Deliver executed once. No recursive request chains are accepted from this notification.
             let mut store = self.store(State::new(self.manifest.clone(), port)?);
             store.data_mut().panel_call = true;
+            let holds = store.data().holds.clone();
             let l = self.linker()?;
-            tokio::time::timeout(Duration::from_secs(30), async {
+            let call = tokio::time::timeout(Duration::from_secs(30), async {
                 let p = b::PanelPlugin::instantiate_async(&mut store, &self.component, &l).await?;
                 let event = panel_types::Event::Executed(panel_types::Executed { entry, outcome });
                 p.solidcraft_plugin_panel()
@@ -1153,22 +1244,41 @@ impl Plugin {
                     store.data().queued.is_empty(),
                     "Executed notifications cannot queue more work in this text host"
                 );
+                store.data_mut().drawing = true;
+                holds.store(false, Ordering::SeqCst);
                 store.data_mut().reset(false);
                 let mut items = p.solidcraft_plugin_panel().call_render(&mut store).await?;
                 let markers = p.solidcraft_plugin_panel().call_markers(&mut store).await?;
                 panel_valid(&mut items, &markers)?;
-                self.draw_panel(&items, view);
-                *previous = items;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .context("limit: executed deadline")??;
+                Ok::<_, anyhow::Error>(items)
+            });
+            let Some(result) = input.unless_urgent(previous, &stops, &holds, call).await else {
+                refresh.retry(std::time::Instant::now());
+                continue;
+            };
+            let items = result.context("limit: executed deadline")??;
+            self.draw_panel(&items, view);
+            *previous = items;
             if let Some(seconds) = store.data_mut().refresh.take() {
                 refresh.schedule(seconds, std::time::Instant::now());
             }
             self.record_version()?;
         }
         Ok(())
+    }
+    fn physical(&self, name: &str) -> bool {
+        self.manifest
+            .entries
+            .iter()
+            .any(|e| e.name == name && e.effect == "physical")
+    }
+    /// The Stop and Cancel actions a press can make in this view.
+    fn stops(&self, view: (bool, bool)) -> Vec<String> {
+        ["stop", "cancel"]
+            .into_iter()
+            .filter(|name| view.0 && self.physical(name))
+            .map(str::to_string)
+            .collect()
     }
 }
 
