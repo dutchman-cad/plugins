@@ -55,7 +55,7 @@ pub(crate) fn copy_of(entry: &Value) -> Option<(u64, u64)> {
 }
 
 /// The part name. The service's name for a copy ends with its numbers, shown separately.
-pub(crate) fn part_name<'a>(name: &'a str, copy: Option<(u64, u64)>) -> &'a str {
+pub(crate) fn part_name(name: &str, copy: Option<(u64, u64)>) -> &str {
     copy.and_then(|(number, of)| name.strip_suffix(&format!(", {number} of {of}")))
         .unwrap_or(name)
 }
