@@ -1032,10 +1032,9 @@ impl Plugin {
                             urgent.id
                         );
                     }
-                    // After a dropped call the drawing is old and may show the button
-                    // disabled, so the press goes to the plugin by its id.
-                    let pressed = (urgent.cut && !urgent.line.trim_start().starts_with('{'))
-                        .then_some(urgent.id);
+                    // The drawing may have changed or be old since this was typed: a number
+                    // could now name another button. The press goes to the plugin by its id.
+                    let pressed = (!urgent.line.trim_start().starts_with('{')).then_some(urgent.id);
                     (urgent.line, pressed)
                 }
                 None => match input.next(Duration::from_millis(100))? {
@@ -1190,7 +1189,8 @@ impl Plugin {
                 return Ok::<_, anyhow::Error>((None::<Vec<panel_types::Item>>, queued));
             }
             store.data_mut().drawing = true;
-            holds.store(false, Ordering::SeqCst);
+            // Dropping the call would lose any action it queued.
+            holds.store(!queued.is_empty(), Ordering::SeqCst);
             store.data_mut().reset(false);
             let mut items = p.solidcraft_plugin_panel().call_render(&mut store).await?;
             store.data_mut().reset(false);

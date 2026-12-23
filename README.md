@@ -259,7 +259,8 @@ A printer in `attention` (waiting for a person) or `busy` (a non-print operation
 running) shows the companion's reason under its row. Attention also marks the widget.
 A Stop or Cancel press does not wait for a slow print service to finish a refresh or a
 drawing of the panel. After two seconds the terminal host drops that work and takes the press
-next; presses typed before it are not run, and the panel says which. A request that changes
+next; presses typed before it are not run, and the panel says which. Typing `stop` or `cancel`
+at a confirmation question answers "no" to it and presses that button next. A request that changes
 something, such as an upload, a queue change or a Start, is never cut off: Stop waits for its
 answer, at most 20 seconds. A press that asks for a machine action goes to its confirmation
 before the panel is drawn again.

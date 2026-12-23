@@ -1347,6 +1347,10 @@ impl panel::Guest for Print {
                         {
                             save(key, &json!(s))?
                         }
+                        // A JSON event may give the count as a number.
+                        panel::Value::Number(n) if key == "copies" => {
+                            save(key, &json!(n.to_string()))?
+                        }
                         _ => {}
                     }
                 }
@@ -2990,6 +2994,17 @@ mod tests {
         add("2");
         assert_eq!(load("copies"), "1");
         assert!(load("error").is_null());
+        // A JSON event's number is the count, not the one typed before. Only a count above
+        // one makes the panel report a reply with a single entry.
+        answer(201, json!({"id": "c"}));
+        Print::handle(panel::Event::Action(panel::Action {
+            id: "queue-any".into(),
+            inputs: vec![("copies".into(), panel::Value::Number(3.0))],
+            camera: None,
+        }))
+        .unwrap();
+        let error = load("error");
+        assert!(error.as_str().unwrap().contains("not 3"), "{error}");
         PANEL_MOCK.with(|v| *v.borrow_mut() = false);
     }
 

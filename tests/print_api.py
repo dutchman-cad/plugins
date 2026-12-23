@@ -713,7 +713,7 @@ class PrintSmoke(unittest.TestCase):
     def sent(self, suffix):
         return [r for r in self.requests if r[1] == "POST" and r[2].endswith(suffix)]
 
-    def stop_while_hung(self, hang):
+    def stop_while_hung(self, hang, typed_first=()):
         self.state = "printing"
         self.needs_clearing = False
         send, finish = self.open_panel()
@@ -722,6 +722,8 @@ class PrintSmoke(unittest.TestCase):
         self.hang = hang
         self.assertTrue(self.hung.wait(60), "No refresh reached the slow request")
         started = time.monotonic()
+        for line in typed_first:
+            send(line)
         send("stop")
         # The held request lasts 60 s and the client gives up after 20 s.
         self.assertTrue(stopped.wait(15), "Stop waited for the slow request")
@@ -734,6 +736,9 @@ class PrintSmoke(unittest.TestCase):
 
     def test_stop_does_not_wait_for_a_hung_refresh(self):
         self.stop_while_hung(lambda method, path, body: path == "/api/v1/printers")
+
+    def test_a_blank_line_does_not_make_stop_wait(self):
+        self.stop_while_hung(lambda method, path, body: path == "/api/v1/printers", [""])
 
     def test_stop_does_not_wait_for_a_hung_queue_read(self):
         self.stop_while_hung(lambda method, path, body: path.startswith("/api/v1/queue"))
