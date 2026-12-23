@@ -130,8 +130,9 @@ or a release. Sibling revisions come from `ci.yml`. A manual run on a branch onl
 packages.
 
 Packaging runs `scripts/license-notices.py`, which needs Cargo and the sibling checkouts. It
-writes `THIRD-PARTY-NOTICES.txt` and `licenses/` into the package, and stops on a crate with no
-license expression or text, or a license it does not allow.
+writes `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html` (the Rust standard library's notices,
+from the toolchain) and `licenses/` into the package, and stops on a crate with no license
+expression or text, or a license it does not allow.
 
 ## Building and testing
 

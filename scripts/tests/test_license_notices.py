@@ -108,6 +108,14 @@ class Notices(unittest.TestCase):
                                  "licenses/pilot/NOTICE": "pilot notice\n",
                                  "licenses/print/NOTICE": "print notice\n"})
 
+    def test_the_standard_library_page_is_carried_unchanged(self):
+        page = self.root / "share/doc/rust/COPYRIGHT-library.html"
+        with self.assertRaisesRegex(notices.Refused, "no standard library notices"):
+            notices.library_notices(self.root)
+        page.parent.mkdir(parents=True)
+        page.write_bytes(b"<p>Library words</p>\r\n")
+        self.assertEqual(notices.library_notices(self.root), "<p>Library words</p>\r\n")
+
 
 if __name__ == "__main__":
     unittest.main()
