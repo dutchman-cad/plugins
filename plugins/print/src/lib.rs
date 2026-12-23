@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use tests::{host, net, store};
 mod queue_view;
+mod waiting_jobs;
 struct Print;
 fn invalid(s: impl ToString) -> E {
     E::Invalid(s.to_string())
@@ -1444,6 +1445,7 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
     if let Err(error) = result {
         items.push(text(message(error)));
     }
+    waiting_jobs::render(items, selected);
     items.push(panel::Item::Heading("Recent prints".into()));
     if let Some(printer) = selected.as_str() {
         match draw_read(&format!(
@@ -1590,6 +1592,8 @@ impl panel::Guest for Print {
                         &json!({"queue": id, "position": position.saturating_sub(1)}),
                     )
                     .map(|_| ())
+                } else if let Some(id) = action.id.strip_prefix(waiting_jobs::PREFIX) {
+                    waiting_jobs::add(id)
                 } else if action.id == "queue-this" || action.id == "queue-any" {
                     let target = if action.id == "queue-this" {
                         load("printer")
@@ -1872,6 +1876,7 @@ mod component_exports {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    mod waiting;
 
     #[test]
     fn save_failure_warning_follows_selected_report() {
@@ -1944,6 +1949,7 @@ mod tests {
             MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
         };
         pub fn fetch(req: &Request) -> Result<Response, E> {
+            waiting::note_queue_post(req);
             if let Some(hung) = HUNG.with(|v| v.borrow().clone()) {
                 REQUESTS.with(|v| v.borrow_mut().push(req.url.clone()));
                 return routed(&hung, req);
@@ -1955,6 +1961,7 @@ mod tests {
                 }
                 let path = req.url.strip_prefix("local:dutchman-print").unwrap();
                 let value = match path {
+                    _ if path.starts_with("/api/v1/jobs?") => return waiting::answer_list(req),
                     "/api/v1/confirmations" | "/api/v1/queue/entry/confirmations" => {
                         assert!(matches!(req.method, Method::Post));
                         let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -3111,6 +3118,7 @@ mod tests {
         };
         let value = match path {
             _ if path.starts_with("/api/v1/history?") => json!([]),
+            _ if path.starts_with("/api/v1/jobs?") => return waiting::answer_list(req),
             "/api/v1/printers" => fleet(),
             "/api/v1/queue" | "/api/v1/queue?details=true" => json!([
                 {"id": "entry/1", "job": "job", "target": "any"},

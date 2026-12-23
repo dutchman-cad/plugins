@@ -60,6 +60,8 @@ class PrintSmoke(unittest.TestCase):
         self.extra_printers = []
         self.queue = []
         self.history = []
+        self.waiting = None  # None: an older service without the list of waiting jobs
+        self.lose_queue_reply = False
         case = self
 
         class API(http.server.BaseHTTPRequestHandler):
@@ -94,6 +96,13 @@ class PrintSmoke(unittest.TestCase):
                 if self.path.startswith("/api/v1/history?"):
                     query = parse_qs(urlsplit(self.path).query)
                     return self.reply(200, [r for r in case.history if r["printer"] == query["printer"][0]][:int(query["limit"][0])])
+                if urlsplit(self.path).path == "/api/v1/jobs":
+                    if case.waiting is None:
+                        return self.reply(405, {"error": "Method not allowed."})
+                    printer = parse_qs(urlsplit(self.path).query)["printer"][0]
+                    queued = {e["job"] for e in case.queue}
+                    jobs = [dict(j, queued=j["id"] in queued) for j in case.waiting if j["printer"] == printer]
+                    return self.reply(200, {"jobs": jobs, "more": False})
                 if self.path == "/api/v1/jobs/job%2Fone":
                     return self.reply(200, self.job(case.job_state))
                 if self.path == "/api/v1/printers/bench/check":
@@ -164,6 +173,9 @@ class PrintSmoke(unittest.TestCase):
                     entry = dict(id=f"entry/{len(case.queue) + 1}", job=data["job"], target=data["target"],
                                  profile=None, kind=None, reason=None, prepared=None, attempted=False)
                     case.queue.append(entry)
+                    if case.lose_queue_reply:
+                        self.close_connection = True
+                        return None
                     return self.reply(201, entry)
                 if path.startswith("/api/v1/queue/"):
                     entry_id = unquote(path.split("/")[-2])
@@ -1076,6 +1088,42 @@ class PrintSmoke(unittest.TestCase):
         run = self.run_host("panel", "print", input='{"id":"queue-any"}\nquit\n')
         self.assertIn("check the queue before you try again", run.stdout)
 
+    def waiting_job(self, n):
+        return {"id": f"up/{n}", "printer": "bench", "name": f"Upload {n}", "state": "ready",
+                "estimate": {"seconds": 3720}, "added_at": 1798000000 + n, "expires_at": 1798064396}
+
+    def test_waiting_jobs_are_listed_and_added_to_the_queue_without_a_start(self):
+        self.waiting = [self.waiting_job(n) for n in range(7, 0, -1)]
+        run = self.run_host("panel", "print", input='{"id":"queue-add:up/6"}\nquit\n')
+        first, second = run.stdout.split("Farm overview")[1:3]
+        self.assertIn("Upload 7 — estimated 1 h 2 min — waits until 2026-12-23", first)
+        self.assertLess(first.index("Upload 7"), first.index("Upload 6"))
+        self.assertIn("2 more not shown", first)
+        self.assertNotIn("Upload 2", first)
+        self.assertIn("Upload 6 — estimated 1 h 2 min — already in the queue", second)
+        self.assertIn("(id=queue-add:up/7)", second)
+        self.assertNotIn("(id=queue-add:up/6)", second)
+        posts = [r for r in self.requests if r[1] == "POST" and r[2] == "/api/v1/queue"]
+        self.assertEqual([json.loads(r[4]) for r in posts], [{"job": "up/6", "target": "bench"}])
+        self.assertEqual(self.machine_requests(self.requests), [("POST", "/api/v1/queue")])
+        self.assertEqual(self.state, "idle")
+
+    def test_an_older_service_shows_no_waiting_jobs_and_no_error(self):
+        run = self.run_host("panel", "print", input="quit\n")
+        self.assertTrue(any(r[2] == "/api/v1/jobs?printer=bench" for r in self.requests))
+        self.assertNotIn("Waiting jobs", run.stdout)
+        self.assertNotIn("not allowed", run.stdout)
+        self.assertIn("Recent prints", run.stdout)
+
+    def test_an_unanswered_add_says_it_may_have_happened_and_is_sent_once(self):
+        self.waiting = [self.waiting_job(1)]
+        self.lose_queue_reply = True
+        self.state = "printing"
+        run = self.run_host("panel", "print", input='{"id":"queue-add:up/1"}\nquit\n')
+        self.assertIn("The job may or may not be in the queue", run.stdout)
+        self.assertRegex(run.stdout.rsplit("Farm overview", 1)[1], r"Stop Workbench \(id=stop\) — button(?! \(disabled)")
+        self.assertEqual(self.machine_requests(self.requests), [("POST", "/api/v1/queue")])
+
     def hung_panel(self, hung):
         """Opens the panel on a service that never answers one read. Returns the output,
         the seconds it took and the requests seen."""
@@ -1100,6 +1148,8 @@ class PrintSmoke(unittest.TestCase):
                     value = [{"id": "entry/1", "job": "one", "target": "any", "attempted": False}]
                 elif path == "/api/v1/queue/proposals":
                     value = [{"id": "entry/1", "printer": "bench"}]
+                elif path == "/api/v1/jobs":
+                    value = {"jobs": [], "more": False}
                 elif path == "/api/v1/jobs/one":
                     value = {"name": "Part"}
                 elif path.endswith("/confirmations"):
@@ -1148,7 +1198,7 @@ class PrintSmoke(unittest.TestCase):
                  ("GET", "/api/v1/queue/proposals"), ("GET", "/api/v1/jobs/one"),
                  ("POST", "/api/v1/confirmations"),
                  ("POST", "/api/v1/queue/entry%2F1/confirmations"),
-                 ("GET", "/api/v1/history")]
+                 ("GET", "/api/v1/jobs"), ("GET", "/api/v1/history")]
         # Each waits out the host's 20-second request limit, so they run side by side.
         with ThreadPoolExecutor(len(reads)) as pool:
             results = list(pool.map(self.hung_panel, reads))
