@@ -783,7 +783,8 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(self.state, "idle")
 
     def panel_buttons(self, output):
-        return {k: "false" if v else "true" for k, v in re.findall(r'\[\d+\] .*? \(id=([^\n)]+)\) — button( \(disabled\))?', output) if k != "check" and not k.startswith(("queue-", "select:", "farm-"))}
+        # Only buttons that can change something: "check" and "history-totals" just read.
+        return {k: "false" if v else "true" for k, v in re.findall(r'\[\d+\] .*? \(id=([^\n)]+)\) — button( \(disabled\))?', output) if k not in ("check", "history-totals") and not k.startswith(("queue-", "select:", "farm-"))}
 
     def reviewed_actions(self):
         return [json.loads(r[4])["action"] for r in self.requests if r[2] == "/api/v1/confirmations"]
