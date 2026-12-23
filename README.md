@@ -111,6 +111,28 @@ spaces when quoted. For example, `./dutchman-plugins solidcraft -- --control 787
 starts an installed SolidCraft with its control channel enabled. SolidCraft is a
 separate download; it is not needed for the Print panel.
 
+## Releasing
+
+The `Release drafts` workflow turns a pushed version tag into a **draft** release with one
+package per system (`dutchman-plugins-<version>-<OS>-<architecture>.tar.gz`, the same
+contents as CI's) and a `.sha256` file for each. It never creates a tag, publishes a release
+or marks one as latest.
+
+1. Pick a commit on `main` whose CI run is completely green.
+2. Tag it with `v` and the exact version in `Cargo.toml`, `X.Y.Z` or `X.Y.Z-rc.N` for a
+   candidate (`N` from 1), and push the tag. A candidate's draft is marked as a pre-release.
+3. Try the draft's packages, and check the license files they carry, before publishing it on
+   GitHub.
+
+The workflow refuses a tag that does not match the version, a commit without green CI on
+`main`, a missing or incomplete package, a wrong checksum, and a tag that already has a draft
+or a release. Sibling revisions come from `ci.yml`. A manual run on a branch only builds the
+packages.
+
+Packaging runs `scripts/license-notices.py`, which needs Cargo and the sibling checkouts. It
+writes `THIRD-PARTY-NOTICES.txt` and `licenses/` into the package, and stops on a crate with no
+license expression or text, or a license it does not allow.
+
 ## Building and testing
 
 The Python smoke tests are Linux-only. Host unit tests run on all three operating
