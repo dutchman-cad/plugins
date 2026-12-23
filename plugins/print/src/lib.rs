@@ -40,14 +40,22 @@ fn api(path: &str, post: bool, mesh: bool) -> Result<Value, E> {
 const NO_REPLY: &str =
     "The print service did not answer. Check that it is running. Printer status here may be old.";
 const NO_ACTION_REPLY: &str = "Check the printer before you do anything else: the print service did not answer, so this command may or may not have reached it. To stop a print now, use the printer's own controls.";
+const UNKNOWN_OUTCOME: &str = "Check the printer before you do anything else: this command may or may not have reached it. To stop a print now, use the printer's own controls.";
 const NO_ADD_REPLY: &str = "The print service did not answer. The job may or may not be in the queue: read the queue before you add it again.";
+const NO_CHANGE_REPLY: &str = "The print service did not answer. The queue may or may not have changed: check the queue before you try again.";
+const CHECK_QUEUE: &str =
+    "The queue may or may not have changed: check the queue before you try again.";
+const OLD_STATUS_START: &str =
+    "This status may be old. Refresh the panel before you start a print.";
+const NOT_READ: &str =
+    "Not read: the print service is slow or did not answer. It is read again at the next refresh.";
 const NO_COPIES: &str = "This version of Dutchman Print does not support copies yet. Nothing was added. Update Dutchman Print, or set copies to 1.";
 const QUEUE_SILENT: &str =
     "The print service did not answer about the queue. It is read again at the next refresh.";
 /// After an unanswered queue request the queue is left alone until a refresh, so that
 /// drawing the panel, Stop included, does not wait for it again after every press.
 fn note_silence(error: &E) {
-    if matches!(error, E::Failed(s) if s == NO_REPLY || s == NO_ADD_REPLY) {
+    if matches!(error, E::Failed(s) if s == NO_REPLY || s == NO_ADD_REPLY || s == NO_CHANGE_REPLY) {
         let _ = save("queue_silent", &json!(true));
     }
 }
@@ -55,7 +63,7 @@ fn queue_read(path: &str) -> Result<Value, E> {
     if load("queue_silent") == true {
         return Err(E::Failed(QUEUE_SILENT.into()));
     }
-    let result = api(path, false, false);
+    let result = draw_read(path);
     if let Err(error) = &result {
         note_silence(error);
     }
@@ -77,14 +85,17 @@ fn dispatch_note(challenge: &Value) -> Option<String> {
         ),
     }
 }
-/// Replaces the host's two transport failures; every other error already says more.
-fn no_reply(error: E, text: &str) -> E {
-    let unanswered = match &error {
+/// The host's two transport failures: no reply came back.
+fn unanswered(error: &E) -> bool {
+    match error {
         E::Failed(s) => s == "Local service request failed",
         E::Limit(s) => s == "Local request exceeded 20 seconds",
         _ => false,
-    };
-    if unanswered {
+    }
+}
+/// Replaces the host's two transport failures; every other error already says more.
+fn no_reply(error: E, text: &str) -> E {
+    if unanswered(&error) {
         E::Failed(text.into())
     } else {
         error
@@ -128,8 +139,70 @@ fn request_method(
             format: net::MeshFormat::ThreeMf,
             quality: net::MeshQuality::Standard,
         }),
+    })
+    .inspect_err(|error| {
+        if unanswered(error) {
+            let _ = save("stale", &json!(true));
+        }
     })?;
     decode_response(response.status, &response.body)
+}
+/// Longest a call may have run before drawing starts no further request. One request can
+/// wait 20 seconds and the host ends the whole call after 30.
+const DRAW_SECONDS: u64 = 6;
+/// Whether drawing may still ask the service. Not while the status may be old: after one
+/// unanswered request the next would likely hang too, and Stop would never be drawn.
+fn may_draw() -> bool {
+    load("stale") != true
+        && load("started")
+            .as_u64()
+            .is_none_or(|t| now().saturating_sub(t) <= DRAW_SECONDS)
+}
+/// A read made only to draw the panel.
+fn draw_read(path: &str) -> Result<Value, E> {
+    if !may_draw() {
+        return Err(E::Failed(NOT_READ.into()));
+    }
+    api(path, false, false)
+}
+/// Sends a queue change. A reply that does not say what happened says to look before
+/// repeating it.
+fn queue_send(
+    path: &str,
+    method: net::Method,
+    body: Option<&Value>,
+    silent: &str,
+) -> Result<(u16, Value), E> {
+    request_method(path, method, false, body).map_err(|error| {
+        if unanswered(&error) {
+            E::Failed(silent.into())
+        } else if matches!(error, E::Invalid(_)) {
+            check_queue(error)
+        } else {
+            error
+        }
+    })
+}
+fn check_queue(error: E) -> E {
+    E::Failed(format!("{} {CHECK_QUEUE}", message(error)))
+}
+fn queue_reply(status: u16, value: Value) -> Result<Value, E> {
+    checked(status, value).map_err(|error| {
+        if status >= 500 {
+            check_queue(error)
+        } else {
+            error
+        }
+    })
+}
+fn queue_write(
+    path: &str,
+    method: net::Method,
+    body: Option<&Value>,
+    silent: &str,
+) -> Result<Value, E> {
+    let (status, value) = queue_send(path, method, body, silent)?;
+    queue_reply(status, value)
 }
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 fn decode_response(status: u16, body: &[u8]) -> Result<(u16, Value), E> {
@@ -217,12 +290,17 @@ fn read_printers() -> Result<Value, E> {
             "Print service sent an unreadable printer list. Refresh the panel.",
         ));
     }
+    let previous = load("printers");
     save("printers", &value)?;
     let selected = load("printer");
     if !value
         .as_array()
         .is_some_and(|a| a.iter().any(|p| p["id"] == selected))
     {
+        if let Some(old) = selected.as_str() {
+            let listed = previous.as_array().map(Vec::as_slice).unwrap_or_default();
+            save("moved", &json!(printer_name(listed, old)))?;
+        }
         save(
             "printer",
             &value.get(0).map(|p| p["id"].clone()).unwrap_or(Value::Null),
@@ -246,10 +324,18 @@ fn now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-// One reviewed challenge per action. A dispatch challenge records its queue entry, and
-// challenge_matches checks it, so entry ids (which store keys cannot hold) stay out of keys.
-fn challenge_key(entry: &str, _params: &Value) -> String {
-    format!("challenge_{entry}")
+// One reviewed challenge per action, and for dispatch one per queue entry: a single one
+// would be overwritten by the next queued job. Entry ids hold characters that store keys
+// cannot, so the key is their hex form. An id too long for a key shares the plain key, where
+// challenge_matches still checks the entry.
+fn challenge_key(entry: &str, params: &Value) -> String {
+    match params["queue"].as_str() {
+        Some(id) if entry == "dispatch" && id.len() <= 50 => {
+            let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("challenge_dispatch_{hex}")
+        }
+        _ => format!("challenge_{entry}"),
+    }
 }
 fn queue_id(params: &Value) -> Result<&str, E> {
     params["queue"]
@@ -285,6 +371,9 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
         request["job"] = params["job"].clone();
     }
     let key = challenge_key(entry, params);
+    if entry == "dispatch" {
+        remember_dispatch(&key)?;
+    }
     save(&key, &Value::Null)?;
     let mut challenge = if entry == "dispatch" {
         api_body(
@@ -355,11 +444,14 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     save("review_pending", &Value::Null)?;
     let (status, value) =
         request(path, true, false, Some(&json!({"confirmation":id}))).map_err(|e| {
-            // A Start may have gone out: the saved "idle" no longer says nothing is printing.
-            let _ = save("stale", &json!(true));
+            outcome_unknown();
             no_reply(e, NO_ACTION_REPLY)
         })?;
     let not_sent = value["sent"] == false;
+    // A server error may come after the command went out, unless the service says it did not.
+    if status >= 500 && !not_sent && !value["error"].as_str().is_some_and(says_not_sent) {
+        outcome_unknown();
+    }
     if not_sent || status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
         // Reconcile through a read only. A new press and approval are required.
         save("review_pending", &json!({"entry": entry, "params": params}))?;
@@ -379,6 +471,17 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     }
     result
 }
+/// A command may have gone out: a saved "idle" no longer says nothing is printing.
+fn outcome_unknown() {
+    let _ = save("stale", &json!(true));
+    let _ = save("unknown", &json!(true));
+}
+fn says_not_sent(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["nothing was sent", "not sent"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
 /// Drops every cached review; rendering asks the service for fresh ones.
 fn forget_reviews() -> Result<(), E> {
     for action in [
@@ -386,15 +489,36 @@ fn forget_reviews() -> Result<(), E> {
     ] {
         save(&format!("challenge_{action}"), &Value::Null)?;
     }
-    Ok(())
+    for key in load("dispatch_reviews").as_array().into_iter().flatten() {
+        if let Some(key) = key.as_str() {
+            save(key, &Value::Null)?;
+        }
+    }
+    save("dispatch_reviews", &json!([]))
+}
+/// Most dispatch reviews kept at once; the queue shows 20 entries a page.
+const DISPATCH_REVIEWS: usize = 40;
+/// Lists the dispatch review keys in use, so that they can all be dropped.
+fn remember_dispatch(key: &str) -> Result<(), E> {
+    let mut keys: Vec<Value> = load("dispatch_reviews")
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if keys.iter().any(|k| k == key) {
+        return Ok(());
+    }
+    while keys.len() >= DISPATCH_REVIEWS {
+        if let Some(oldest) = keys.first().and_then(Value::as_str) {
+            save(oldest, &Value::Null)?;
+        }
+        keys.remove(0);
+    }
+    keys.push(json!(key));
+    save("dispatch_reviews", &json!(keys))
 }
 /// Adds the panel's "nothing happened" line unless the service text already says nothing was sent.
 fn with_nothing_happened(text: &str) -> String {
-    let lower = text.to_lowercase();
-    if ["nothing was sent", "not sent"]
-        .iter()
-        .any(|phrase| lower.contains(phrase))
-    {
+    if says_not_sent(text) {
         text.to_string()
     } else {
         format!("{text} Nothing happened at the printer.")
@@ -431,12 +555,16 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
             if count > 1 {
                 body["copies"] = json!(count);
             }
-            let (status, value) = request("/api/v1/queue", true, false, Some(&body))
-                .map_err(|e| no_reply(e, NO_ADD_REPLY))?;
+            let (status, value) = queue_send(
+                "/api/v1/queue",
+                net::Method::Post,
+                Some(&body),
+                NO_ADD_REPLY,
+            )?;
             if count > 1 && status == 422 {
                 return Err(E::Failed(NO_COPIES.into()));
             }
-            let added = checked(status, value)?;
+            let added = queue_reply(status, value)?;
             queue_view::check_added(count, &added).map_err(E::Failed)?;
             return Ok(added);
         }
@@ -445,16 +573,14 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
             if load(&challenge_key("dispatch", params))["queue"] == params["queue"] {
                 save(&challenge_key("dispatch", params), &Value::Null)?;
             }
-            let (status, value) = request_method(&path, net::Method::Delete, false, None)
-                .map_err(|e| no_reply(e, NO_REPLY))?;
-            return checked(status, value);
+            return queue_write(&path, net::Method::Delete, None, NO_CHANGE_REPLY);
         }
         "queue-move" => {
-            return api_body(
+            return queue_write(
                 &format!("/api/v1/queue/{}/move", encode(queue_id(params)?)),
-                true,
-                false,
+                net::Method::Post,
                 Some(&json!({"position": params["position"]})),
+                NO_CHANGE_REPLY,
             );
         }
         _ => {}
@@ -549,7 +675,15 @@ fn message(error: E) -> String {
 impl command::Guest for Print {
     fn execute(entry: String, params: String) -> Result<String, E> {
         let params = serde_json::from_str(&params).map_err(invalid)?;
-        let result = execute(&entry, &params);
+        save("unknown", &Value::Null)?;
+        let result = execute(&entry, &params).map_err(|error| {
+            let text = message(error.clone());
+            if load("unknown") != true || text == NO_ACTION_REPLY {
+                error
+            } else {
+                E::Failed(format!("{UNKNOWN_OUTCOME} The print service said: {text}"))
+            }
+        });
         if let Err(error) = &result {
             save("error", &json!(message(error.clone())))?;
         } else {
@@ -641,22 +775,34 @@ fn reviewed_button(items: &mut Vec<panel::Item>, entry: &str, label: &str, enabl
     }
     reviewed_button_params(items, entry, entry, label, enabled, &action_params(entry));
 }
-/// With old status, Stop is offered without asking for a review first: that request could
-/// hang on every redraw. A press asks for it.
+/// Stop is grey only when a current status says the printer is idle. With an old status, or a
+/// printer that is offline, in error or busy, no review is asked for while drawing, since that
+/// request could hang on every redraw. A press asks for it. The label names the printer.
 fn stop_button(items: &mut Vec<panel::Item>, p: &Value) {
     let stale = load("stale") == true;
+    let name = short(p["name"].as_str().unwrap_or("Printer"));
+    let label = format!("Stop {name}");
+    if !stale && p["state"] == "idle" {
+        reviewed_button(items, "stop", &label, false);
+        return;
+    }
     let params = action_params("stop");
-    if stale
+    let on_press = stale || matches!(p["state"].as_str(), Some("offline" | "error" | "busy"));
+    if on_press
         && supports(p, "stop")
         && !challenge_matches(&load(&challenge_key("stop", &params)), &params)
     {
-        items.push(text(
-            "This status may be old. Press Stop to ask the print service. To stop a print now, use the printer's own controls."
-                .into(),
-        ));
-        items.push(button("stop", "Stop", true));
+        let why = if stale {
+            "This status may be old.".to_string()
+        } else {
+            format!("{name} may not be able to answer.")
+        };
+        items.push(text(format!(
+            "{why} Press {label} to ask the print service. If it does not answer, use the printer's own controls."
+        )));
+        items.push(button("stop", &label, true));
     } else {
-        reviewed_button(items, "stop", "Stop", busy(p) || unknown_state(p) || stale);
+        reviewed_button(items, "stop", &label, true);
     }
 }
 fn reviewed_button_params(
@@ -667,9 +813,21 @@ fn reviewed_button_params(
     enabled: bool,
     params: &Value,
 ) {
+    // Nothing starts from a status that may be old.
+    let enabled = enabled && !(matches!(entry, "print" | "dispatch") && load("stale") == true);
     if enabled {
         let mut challenge = load(&challenge_key(entry, params));
         if !challenge_matches(&challenge, params) {
+            if !may_draw() {
+                // A press asks for the review; nothing is done until it is confirmed.
+                if entry != "stop" {
+                    items.push(text(format!(
+                        "Press {label} to ask the print service for a review."
+                    )));
+                }
+                items.push(button(id, label, true));
+                return;
+            }
             match review(entry, params) {
                 Ok(value) => challenge = value,
                 Err(error) => {
@@ -928,17 +1086,24 @@ fn totals_line(summary: &Value) -> Option<String> {
     }
     (!parts.is_empty()).then(|| format!("Last 30 days: {}", parts.join(", ")))
 }
-/// Reads the chosen printer's totals when asked. Any failure just leaves them hidden.
+/// Reads the chosen printer's totals when asked, or says why there are none.
 fn load_totals() {
     let printer = load("printer");
-    let line = printer.as_str().and_then(|id| {
+    let line = printer.as_str().map(|id| {
         let since = rfc3339(now().saturating_sub(TOTALS_SECONDS));
         let path = format!(
             "/api/v1/history/summary?printer={}&since={}",
             encode(id),
             encode(&since)
         );
-        totals_line(&api(&path, false, false).ok()?)
+        match api(&path, false, false) {
+            Ok(summary) => totals_line(&summary)
+                .unwrap_or_else(|| "Totals are not available: the print service sent none.".into()),
+            Err(error) => format!(
+                "Totals are not available. {}",
+                service_text(&message(error))
+            ),
+        }
     });
     let _ = save("totals", &json!({"printer": printer, "line": line}));
 }
@@ -1281,11 +1446,10 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
     }
     items.push(panel::Item::Heading("Recent prints".into()));
     if let Some(printer) = selected.as_str() {
-        match api(
-            &format!("/api/v1/history?printer={}&limit=5", encode(printer)),
-            false,
-            false,
-        ) {
+        match draw_read(&format!(
+            "/api/v1/history?printer={}&limit=5",
+            encode(printer)
+        )) {
             Ok(history) => {
                 if let Some(records) = history.as_array() {
                     if records.is_empty() {
@@ -1314,6 +1478,7 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
 }
 impl panel::Guest for Print {
     fn handle(event: panel::Event) -> Result<(), E> {
+        let _ = save("started", &json!(now()));
         if matches!(event, panel::Event::Opened) {
             // Totals from an earlier visit would be out of date.
             let _ = save("totals", &Value::Null);
@@ -1327,10 +1492,16 @@ impl panel::Guest for Print {
         let result = match event {
             panel::Event::Opened | panel::Event::Refresh => printers().map(|_| ()),
             panel::Event::Action(action) => (|| {
+                // A press made on a drawing that named another printer is not carried over.
+                let drawn = load("drawn");
+                let unseen = drawn.is_string() && load("printer") != drawn;
                 for (key, value) in &action.inputs {
                     match value {
                         panel::Value::Selected(n) if key == "printer" => {
                             if let Some(p) = load("printers").get(*n as usize) {
+                                if p["id"] != load("printer") {
+                                    save("moved", &Value::Null)?;
+                                }
                                 save("printer", &p["id"])?;
                             }
                         }
@@ -1368,6 +1539,7 @@ impl panel::Guest for Print {
                         .as_array()
                         .is_some_and(|a| a.iter().any(|p| p["id"] == id));
                     if known {
+                        save("moved", &Value::Null)?;
                         save("printer", &json!(id))
                     } else {
                         Err(invalid(
@@ -1391,6 +1563,8 @@ impl panel::Guest for Print {
                     if !challenge_matches(&challenge, &params) {
                         // Rendering obtains a fresh proposal and review before another press.
                         Ok(())
+                    } else if load("stale") == true {
+                        Err(invalid(OLD_STATUS_START))
                     } else {
                         host::request_execute(
                             "dispatch",
@@ -1431,6 +1605,11 @@ impl panel::Guest for Print {
                 } else if ["print", "cancel", "pause", "resume", "clear", "stop"]
                     .contains(&action.id.as_str())
                 {
+                    if unseen {
+                        return Err(invalid(
+                            "The selected printer changed since the panel was drawn. Read the panel, then press again.",
+                        ));
+                    }
                     let fleet = load("printers");
                     let selected = load("printer");
                     let current = fleet
@@ -1445,6 +1624,8 @@ impl panel::Guest for Print {
                     let challenge = load(&format!("challenge_{}", action.id));
                     if !challenge_matches(&challenge, &params) {
                         review(&action.id, &params).map(|_| ())
+                    } else if action.id == "print" && load("stale") == true {
+                        Err(invalid(OLD_STATUS_START))
                     } else {
                         host::request_execute(
                             &action.id,
@@ -1467,8 +1648,10 @@ impl panel::Guest for Print {
                     let pending = load("review_pending");
                     save("review_pending", &Value::Null)?;
                     if let Some(entry) = pending["entry"].as_str() {
-                        let _ = printers();
-                        let _ = review(entry, &pending["params"]);
+                        // With no answer to the status, a review would only wait as well.
+                        if printers().is_ok() {
+                            let _ = review(entry, &pending["params"]);
+                        }
                     }
                     Err(E::Failed(e))
                 }
@@ -1496,6 +1679,7 @@ impl panel::Guest for Print {
         let fleet = load("printers");
         let fleet = fleet.as_array().cloned().unwrap_or_default();
         let selected = load("printer");
+        let _ = save("drawn", &selected);
         let current = fleet.iter().find(|p| p["id"] == selected);
         let active = fleet.iter().filter(|p| busy(p)).max_by(|a, b| {
             (a["state"] == "printing")
@@ -1573,6 +1757,24 @@ impl panel::Guest for Print {
             items.push(text(
                 "The print service could not save its state. Check its data folder's free space and write access."
                     .into(),
+            ));
+        }
+        if let Some(old) = load("moved").as_str() {
+            let old = short(old);
+            let now_selected = current.map_or_else(
+                || "No printer is selected now.".into(),
+                |p| {
+                    let name = short(p["name"].as_str().unwrap_or("Printer"));
+                    format!("{name} is now selected, and the buttons act on {name}.")
+                },
+            );
+            items.push(text(format!(
+                "{old} is no longer listed by the print service. {now_selected} If {old} is printing, use its own controls."
+            )));
+        }
+        if current.is_none() && load("stale") == true {
+            items.push(text(
+                "To stop a print now, use the printer's own controls.".into(),
             ));
         }
         items.push(button("check", "Check printer", current.is_some()));
@@ -1684,6 +1886,8 @@ mod tests {
             ]),
         )
         .unwrap();
+        // Rendering reads the queue and history, so the small service has to answer.
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
         for (selected, expected) in [("bench", 1), ("older", 0), ("recovered", 0), ("missing", 0)] {
             save("printer", &json!(selected)).unwrap();
             let items = Print::render();
@@ -1696,12 +1900,15 @@ mod tests {
                 expected
             );
         }
+        HUNG.with(|v| *v.borrow_mut() = None);
         VALUES.with(|v| v.borrow_mut().clear());
     }
 
     use std::cell::RefCell;
     thread_local! {
         static EXECUTED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        // While set, requests are answered by path; this path alone gets no answer.
+        static HUNG: RefCell<Option<String>> = const { RefCell::new(None) };
         static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
         static REQUESTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
@@ -1737,6 +1944,10 @@ mod tests {
             MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
         };
         pub fn fetch(req: &Request) -> Result<Response, E> {
+            if let Some(hung) = HUNG.with(|v| v.borrow().clone()) {
+                REQUESTS.with(|v| v.borrow_mut().push(req.url.clone()));
+                return routed(&hung, req);
+            }
             if PANEL_MOCK.with(|v| *v.borrow()) {
                 REQUESTS.with(|v| v.borrow_mut().push(req.url.clone()));
                 if let Some(reply) = REPLIES.with(|v| v.borrow_mut().pop_front()) {
@@ -2315,6 +2526,7 @@ mod tests {
         for entry in ["stop", "cancel", "pause", "resume"] {
             VALUES.with(|v| v.borrow_mut().clear());
             REPLIES.with(|v| v.borrow_mut().clear());
+            PANEL_MOCK.with(|v| *v.borrow_mut() = true);
             let params = json!({"printer": "bench", "confirmation": "token", "summary": "Review"});
             save(&challenge_key(entry, &params),
                 &json!({"id": "token", "summary": "Review", "printer": "bench", "expires_at": now() + 600})).unwrap();
@@ -2886,7 +3098,54 @@ mod tests {
         )
         .unwrap();
     }
-    fn answer(status: u16, value: Value) {
+    /// A small service: one printing printer, one idle one and two queued jobs.
+    fn routed(hung: &str, req: &net::Request) -> Result<net::Response, E> {
+        let path = req.url.strip_prefix("local:dutchman-print").unwrap();
+        if path == hung {
+            return Err(E::Limit("Local request exceeded 20 seconds".into()));
+        }
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let review = |action: &Value, job: Value| {
+            json!({"id": "review", "summary": "Fresh review", "observed": {},
+                "expires_at": now() + 600, "printer": body["printer"], "action": action, "job": job})
+        };
+        let value = match path {
+            _ if path.starts_with("/api/v1/history?") => json!([]),
+            "/api/v1/printers" => fleet(),
+            "/api/v1/queue" | "/api/v1/queue?details=true" => json!([
+                {"id": "entry/1", "job": "job", "target": "any"},
+                {"id": "entry/2", "job": "job", "target": "any"}
+            ]),
+            "/api/v1/queue/proposals" => json!([
+                {"id": "entry/1", "printer": "shelf"}, {"id": "entry/2", "printer": "shelf"}
+            ]),
+            "/api/v1/jobs/job" => json!({"name": "Part"}),
+            "/api/v1/confirmations" => review(&body["action"], body["job"].clone()),
+            "/api/v1/queue/entry%2F1/confirmations" | "/api/v1/queue/entry%2F2/confirmations" => {
+                review(&json!("start"), json!("job"))
+            }
+            _ => panic!("unexpected request: {path}"),
+        };
+        reply(200, value.to_string().as_bytes())
+    }
+    fn fleet() -> Value {
+        json!([
+            {"id": "bench", "name": "Bench", "state": "printing"},
+            {"id": "shelf", "name": "Shelf", "state": "idle"}
+        ])
+    }
+    /// A fresh panel on the printing printer, with nothing queued in the mocks.
+    fn fresh_panel() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+        HUNG.with(|v| *v.borrow_mut() = None);
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("printer", &json!("bench")).unwrap();
+        save("printers", &fleet()).unwrap();
+    }
+    fn answer(status: u16, value: &Value) {
         REPLIES.with(|v| {
             v.borrow_mut()
                 .push_back(reply(status, value.to_string().as_bytes()))
@@ -2942,7 +3201,7 @@ mod tests {
             (3, json!([{"id": "a"}, {"id": "b"}, {"id": "c"}])),
         ] {
             queue_panel("idle");
-            answer(201, response.clone());
+            answer(201, &response.clone());
             assert_eq!(
                 execute("queue-add", &json!({"copies": copies})).unwrap(),
                 response
@@ -2961,7 +3220,7 @@ mod tests {
             (201, json!({}), "did not say how many"),
         ] {
             queue_panel("idle");
-            answer(status, response);
+            answer(status, &response);
             let error = message(execute("queue-add", &json!({"copies": 3})).unwrap_err());
             assert!(error.contains(expected), "{error}");
         }
@@ -2984,7 +3243,7 @@ mod tests {
         assert_eq!(load("copies"), "101");
         assert!(load("error").as_str().unwrap().contains("from 1 to 100"));
         REQUESTS.with(|v| assert!(v.borrow().is_empty()));
-        answer(201, json!([{"id": "a"}, {"id": "b"}]));
+        answer(201, &json!([{"id": "a"}, {"id": "b"}]));
         add("2");
         assert_eq!(load("copies"), "1");
         assert!(load("error").is_null());
@@ -3008,14 +3267,14 @@ mod tests {
         );
         REQUESTS.with(|v| assert!(v.borrow().is_empty()));
         // An older service: the job is asked for its name, and nothing else is shown.
-        answer(200, json!({"name": "Old part"}));
+        answer(200, &json!({"name": "Old part"}));
         let old = json!({"job": "job", "target": "any"});
         assert_eq!(
             queue_line(0, &old, &Value::Null, &fleet),
             "1. Old part — target: any — proposed printer: none"
         );
         // Missing and wrongly typed fields are left out.
-        answer(404, json!({}));
+        answer(404, &json!({}));
         let odd = json!({"job": "job", "name": 7, "copy": {"number": 3, "of": 2},
             "estimate_seconds": "soon", "maybe_started": "yes", "bed_check": 1});
         assert_eq!(
@@ -3044,6 +3303,74 @@ mod tests {
             json!({"estimate": {"note": " \u{202e} "}}),
         ] {
             assert_eq!(job_note(&job), None);
+        }
+    }
+
+    fn lose_reply() {
+        REPLIES.with(|v| {
+            v.borrow_mut()
+                .push_back(Err(E::Failed("Local service request failed".into())))
+        });
+    }
+    fn requests() -> Vec<String> {
+        REQUESTS.with(|v| v.borrow().clone())
+    }
+    fn enabled(items: &[panel::Item], id: &str) -> Option<bool> {
+        items.iter().find_map(|item| match item {
+            panel::Item::Button(b) if b.id == id => Some(b.enabled),
+            _ => None,
+        })
+    }
+    fn label(items: &[panel::Item], id: &str) -> String {
+        items
+            .iter()
+            .find_map(|item| match item {
+                panel::Item::Button(b) if b.id == id => Some(b.label.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+    fn says(items: &[panel::Item], part: &str) -> bool {
+        items
+            .iter()
+            .any(|item| matches!(item, panel::Item::Text(t) if t.text.contains(part)))
+    }
+    fn refresh() -> Vec<panel::Item> {
+        use panel::Guest;
+        Print::handle(panel::Event::Refresh).unwrap();
+        Print::render()
+    }
+
+    #[test]
+    fn a_read_that_hangs_is_the_only_one_waited_for_and_stop_is_offered() {
+        for hung in [
+            "/api/v1/printers",
+            "/api/v1/queue?details=true",
+            "/api/v1/queue/proposals",
+            "/api/v1/jobs/job",
+            "/api/v1/confirmations",
+            "/api/v1/queue/entry%2F1/confirmations",
+            "/api/v1/history?printer=bench&limit=5",
+        ] {
+            fresh_panel();
+            HUNG.with(|v| *v.borrow_mut() = Some(hung.into()));
+            let items = refresh();
+            assert_eq!(enabled(&items, "stop"), Some(true), "{hung}");
+            assert_eq!(label(&items, "stop"), "Stop Bench", "{hung}");
+            // Nothing is asked after the request that got no answer.
+            let url = format!("local:dutchman-print{hung}");
+            assert_eq!(requests().last(), Some(&url), "{hung}");
+            assert_eq!(
+                requests().iter().filter(|r| **r == url).count(),
+                1,
+                "{hung}"
+            );
+            // The history is read last, after the buttons; the press itself is refused then.
+            if !hung.starts_with("/api/v1/history") {
+                assert_ne!(enabled(&items, "print"), Some(true), "{hung}");
+                assert_ne!(enabled(&items, "dispatch:entry/2"), Some(true), "{hung}");
+            }
+            HUNG.with(|v| *v.borrow_mut() = None);
         }
     }
 
@@ -3079,12 +3406,12 @@ mod tests {
             queue_panel("idle");
             answer(
                 201,
-                json!({"id": "c", "summary": "Start queued part?", "observed": {},
+                &json!({"id": "c", "summary": "Start queued part?", "observed": {},
                     "expires_at": now() + 600, "printer": "bench", "action": "start", "job": "bound"}),
             );
             answer(
                 status,
-                json!({"estimate": {"note": "Millimetres are assumed."}}),
+                &json!({"estimate": {"note": "Millimetres are assumed."}}),
             );
             let mut items = vec![];
             let params = json!({"queue": "entry", "printer": "bench"});
@@ -3138,10 +3465,208 @@ mod tests {
             assert!(stop_enabled(&Print::render()));
             REQUESTS.with(|v| assert!(v.borrow().iter().all(|url| !url.contains("/queue"))));
             // A refresh reads the queue again.
-            answer(200, json!([{"id": "bench", "state": "printing"}]));
+            answer(200, &json!([{"id": "bench", "state": "printing"}]));
             Print::handle(panel::Event::Refresh).unwrap();
             assert!(load("queue_silent").is_null());
         }
         PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn a_slow_call_draws_without_asking_and_offers_stop() {
+        fresh_panel();
+        save("started", &json!(now() - DRAW_SECONDS - 1)).unwrap();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        let items = Print::render();
+        assert!(requests().is_empty());
+        assert_eq!(enabled(&items, "stop"), Some(true));
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn every_queued_job_keeps_its_own_dispatch_review() {
+        for id in ["entry/1", "entry/2"] {
+            fresh_panel();
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+            let items = refresh();
+            assert_eq!(enabled(&items, "dispatch:entry/1"), Some(true));
+            assert_eq!(enabled(&items, "dispatch:entry/2"), Some(true));
+            REQUESTS.with(|v| v.borrow_mut().clear());
+            press(&format!("dispatch:{id}"));
+            EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&["dispatch".into()][..])));
+            assert!(requests().is_empty(), "{id}");
+            forget_reviews().unwrap();
+            for queued in ["entry/1", "entry/2"] {
+                assert!(load(&challenge_key("dispatch", &json!({"queue": queued}))).is_null());
+            }
+        }
+        HUNG.with(|v| *v.borrow_mut() = None);
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn nothing_is_started_from_an_old_status() {
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+        save("printer", &json!("shelf")).unwrap();
+        save(
+            "job",
+            &json!({"id": "job", "printer": "shelf", "state": "ready"}),
+        )
+        .unwrap();
+        let items = refresh();
+        assert_eq!(enabled(&items, "print"), Some(true));
+        assert_eq!(enabled(&items, "dispatch:entry/1"), Some(true));
+        // The reviews are still saved, but an unanswered command made the status old.
+        outcome_unknown();
+        let items = Print::render();
+        assert_eq!(enabled(&items, "print"), Some(false));
+        assert_ne!(enabled(&items, "dispatch:entry/1"), Some(true));
+        for id in ["print", "dispatch:entry/1"] {
+            press(id);
+            assert_eq!(load("error"), OLD_STATUS_START, "{id}");
+        }
+        EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&[][..])));
+        HUNG.with(|v| *v.borrow_mut() = None);
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_printer_that_cannot_answer_still_has_stop_asked_only_on_the_press() {
+        for state in ["offline", "error", "busy"] {
+            fresh_panel();
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            let printer = json!({"id": "bench", "name": "Bench", "state": state});
+            save("printers", &json!([printer])).unwrap();
+            let mut items = vec![];
+            stop_button(&mut items, &printer);
+            assert_eq!(enabled(&items, "stop"), Some(true), "{state}");
+            assert!(says(&items, "use the printer's own controls"), "{state}");
+            assert!(requests().is_empty(), "{state}");
+            press("stop");
+            assert_eq!(
+                requests(),
+                ["local:dutchman-print/api/v1/confirmations"],
+                "{state}"
+            );
+        }
+        fresh_panel();
+        let mut items = vec![];
+        stop_button(
+            &mut items,
+            &json!({"id": "bench", "name": "Bench", "state": "idle"}),
+        );
+        assert_eq!(enabled(&items, "stop"), Some(false));
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_command_with_no_clear_result_says_it_may_have_reached_the_printer() {
+        let params = json!({"printer": "bench", "confirmation": "token", "summary": "Pause bench"});
+        for (status, body, unknown) in [
+            (500, r#"{"error":"Service failed."}"#, true),
+            (504, "", true),
+            (200, "{", true),
+            (504, r#"{"error":"Too slow.","sent":false}"#, false),
+            (503, r#"{"error":"Nothing was sent."}"#, false),
+            (409, r#"{"error":"Review again."}"#, false),
+        ] {
+            fresh_panel();
+            save(
+                "challenge_pause",
+                &json!({"id": "token", "summary": "Pause bench", "printer": "bench",
+                    "expires_at": now() + 600}),
+            )
+            .unwrap();
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(status, body.as_bytes())));
+            // The shared mock accepts only the pause route for a physical command.
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+            let error = message(
+                <Print as command::Guest>::execute("pause".into(), params.to_string()).unwrap_err(),
+            );
+            assert_eq!(
+                error.contains("may or may not have reached it"),
+                unknown,
+                "{status} {body}: {error}"
+            );
+            assert_eq!(load("stale") == true, unknown, "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn a_stop_never_moves_to_another_printer_silently() {
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        refresh();
+        HUNG.with(|v| *v.borrow_mut() = None);
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        // The selected printer leaves the list and no new drawing arrives before the press.
+        answer(
+            200,
+            &json!([{"id": "shelf", "name": "Shelf", "state": "printing"}]),
+        );
+        printers().unwrap();
+        press("stop");
+        assert_eq!(requests(), ["local:dutchman-print/api/v1/printers"]);
+        assert!(load("error").as_str().unwrap().contains("changed"));
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        let items = Print::render();
+        assert_eq!(label(&items, "stop"), "Stop Shelf");
+        assert!(says(&items, "Bench is no longer listed"));
+        press("select:shelf");
+        assert!(load("moved").is_null());
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn unavailable_totals_say_why() {
+        for (reply_sent, expected) in [
+            (
+                reply(500, br#"{"error": "History storage failed."}"#),
+                "Totals are not available. History storage failed.",
+            ),
+            (
+                Err(E::Failed("Local service request failed".into())),
+                "Totals are not available. The print service did not answer.",
+            ),
+            (
+                reply(200, b"{}"),
+                "Totals are not available: the print service sent none.",
+            ),
+        ] {
+            fresh_panel();
+            REPLIES.with(|v| v.borrow_mut().push_back(reply_sent));
+            press("history-totals");
+            assert!(says(&Print::render(), expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn an_unclear_queue_change_says_to_check_the_queue_first() {
+        for (entry, params) in [
+            ("queue-add", json!({"job": "job"})),
+            ("queue-move", json!({"queue": "entry/1", "position": 0})),
+            ("queue-remove", json!({"queue": "entry/1"})),
+        ] {
+            for failure in ["lost", "500", "unreadable"] {
+                fresh_panel();
+                match failure {
+                    "lost" => lose_reply(),
+                    "500" => answer(500, &json!({"error": "Storage failed."})),
+                    _ => REPLIES.with(|v| v.borrow_mut().push_back(reply(200, b"{"))),
+                }
+                let error = message(execute(entry, &params).unwrap_err());
+                assert!(error.contains("the queue before you"), "{entry}: {error}");
+                assert_eq!(requests().len(), 1);
+            }
+            fresh_panel();
+            answer(409, &json!({"error": "Not possible."}));
+            assert_eq!(
+                message(execute(entry, &params).unwrap_err()),
+                "Not possible."
+            );
+        }
     }
 }

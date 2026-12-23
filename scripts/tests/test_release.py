@@ -161,6 +161,10 @@ class Release(unittest.TestCase):
         self.pack_all()
         self.pack("Linux-X64", without=["THIRD-PARTY-NOTICES.txt"])
         self.refuses_draft("THIRD-PARTY-NOTICES.txt")
+        for name in ("licenses/bridge/LICENSE-MIT", "licenses/bridge/LICENSE-APACHE"):
+            with self.subTest(name=name):
+                self.pack("Linux-X64", without=[name])
+                self.refuses_draft(name)
 
     def test_a_release_that_already_exists(self):
         self.pack_all()

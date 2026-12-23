@@ -258,8 +258,24 @@ every 30 seconds otherwise.
 A printer in `attention` (waiting for a person) or `busy` (a non-print operation is
 running) shows the companion's reason under its row. Attention also marks the widget.
 Stop ends whatever job is live, including one started outside Print, and is the only
-action offered in attention. Stop also stays available when a printer reports a state the
-panel does not know, and when its Stop review fails; pressing it asks for a new review. Cancel withdraws a prepared job that has not started.
+action offered in attention. The button names the printer it acts on. It is grey only when a
+current status says the printer is idle: it can be pressed for a printer that is printing,
+paused, in attention, busy, offline, in error or in a state the panel does not know, when the
+status may be old, and when its Stop review fails. For offline, error, busy or an old status
+the review is asked for only when you press; if nothing answers, use the printer's own
+controls. If the selected printer leaves the service's list, the panel says so and names the
+printer selected instead, and a press made on the older drawing is not carried over to it.
+Cancel withdraws a prepared job that has not started.
+
+One request can wait 20 seconds and one panel call 30. So after a request gets no answer,
+drawing asks the service nothing more until a status read succeeds, and a call that is
+already slow asks nothing more either: queue and history say they were not read, and a
+button without a review asks for one when you press it. Print and Dispatch are disabled
+while the status may be old.
+
+A machine action answered by a server error or an unreadable reply, or not answered, may
+have reached the printer unless the service says nothing was sent: the panel says to check
+the printer first. It never sends the action again by itself.
 
 The panel opens with a Farm overview: a summary line (printer count, how many are
 printing, idle, need a bed check (every printer reporting `needs_clearing`, whatever its state), or are offline or in error, and the queue length) and one
@@ -283,14 +299,15 @@ approval, using the same physical confirmation flow as Print. Bed clearance need
 own separate approval. Each challenge is sent once; dispatch is never retried.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
-The queue is paged in groups of 20. Recent prints shows the selected printer's
+The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear
+answer, check the queue before you try again: adding again can queue the job twice. Recent prints shows the selected printer's
 newest five history records with job name, outcome, ended time and duration (including
 bed-clear audit records, whose duration is unknown).
 
 **Show 30-day totals**, under Recent prints, adds one line for the selected printer:
 finished, stopped, cancelled, failed and unknown-outcome jobs, and print time. It is read
 only when you press the button. Numbers the service does not send are left out, and the line
-stays hidden if the service cannot provide it. Filament totals are not supported yet.
+says why when there are no totals. Filament totals are not supported yet.
 
 The read entries `queue`, `queue-add` (`job`, `target`, `copies`), `queue-remove` (`queue`) and
 `queue-move` (`queue`, zero-based `position`) also expose queue management.
