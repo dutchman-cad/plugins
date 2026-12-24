@@ -3334,7 +3334,7 @@ mod tests {
         };
         let queued = QUEUED.with(|v| v.borrow().clone());
         let value = match path {
-            "/api/v1/queue" if queued.is_some() => {
+            "/api/v1/queue?details=true" if queued.is_some() => {
                 json!([{"id": queued, "job": "job", "target": "any"}])
             }
             "/api/v1/queue/proposals" if queued.is_some() => {
@@ -4301,7 +4301,7 @@ mod tests {
         // On screen: the printing printer.
         refresh();
         press("select:shelf");
-        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue".into()));
+        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue?details=true".into()));
         assert!(std::panic::catch_unwind(Print::render).is_err());
         HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
         REQUESTS.with(|v| v.borrow_mut().clear());
