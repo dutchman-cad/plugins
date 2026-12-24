@@ -669,6 +669,39 @@ impl command::Guest for Print {
         result.map(|v| v.to_string())
     }
 }
+/// The host refuses a panel with a longer button id.
+const BUTTON_ID_BYTES: usize = 64;
+/// Most shortened ids remembered, and the longest id worth remembering.
+const LONG_IDS: usize = 200;
+const LONG_ID_BYTES: usize = 1024;
+/// A button id for a printer or queue entry. One too long for the host is replaced by a
+/// hash, and the id it stands for is saved for the press.
+fn button_id(prefix: &str, id: &str) -> String {
+    let full = format!("{prefix}{id}");
+    if full.len() <= BUTTON_ID_BYTES {
+        return full;
+    }
+    let hash = format!("~{:032x}", fnv1a(id));
+    let mut known = load("long_ids").as_object().cloned().unwrap_or_default();
+    if id.len() <= LONG_ID_BYTES && !known.contains_key(&hash) {
+        // Only a list that has changed over and over gets this long; drawing fills it again.
+        if known.len() >= LONG_IDS {
+            known.clear();
+        }
+        known.insert(hash.clone(), json!(id));
+        let _ = save("long_ids", &Value::Object(known));
+    }
+    format!("{prefix}{hash}")
+}
+/// The printer or queue entry id that a pressed button's id names.
+fn pressed_id(action: &str, prefix: &str) -> Option<String> {
+    let rest = action.strip_prefix(prefix)?;
+    Some(
+        load("long_ids")[rest]
+            .as_str()
+            .map_or_else(|| rest.to_string(), str::to_string),
+    )
+}
 fn button(id: &str, label: &str, enabled: bool) -> panel::Item {
     panel::Item::Button(panel::Button {
         id: id.into(),
@@ -1250,7 +1283,7 @@ fn render_overview(items: &mut Vec<panel::Item>, fleet: &[Value], selected: &Val
         items.push(text(farm_line(p, proposed.as_deref())));
         if let Some(id) = p["id"].as_str() {
             items.push(button(
-                &format!("select:{id}"),
+                &button_id("select:", id),
                 &if p["id"] == *selected {
                     format!(
                         "Selected: {}",
@@ -1344,8 +1377,8 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
             if entry["attempted"] == true {
                 items.push(text("This queued job still reserves its printer after a start attempt. Check the job and printer before removing it.".into()));
             }
-            items.push(button(&format!("remove:{id}"), "Remove from queue", true));
-            items.push(button(&format!("up:{id}"), "Move up", position > 0));
+            items.push(button(&button_id("remove:", id), "Remove from queue", true));
+            items.push(button(&button_id("up:", id), "Move up", position > 0));
             if let Some(printer) = proposal["printer"]
                 .as_str()
                 .filter(|_| entry["attempted"] != true)
@@ -1356,7 +1389,7 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
                 reviewed_button_params(
                     items,
                     "dispatch",
-                    &format!("dispatch:{id}"),
+                    &button_id("dispatch:", id),
                     "Dispatch",
                     true,
                     &params,
@@ -1461,7 +1494,7 @@ impl panel::Guest for Print {
                         _ => {}
                     }
                 }
-                if let Some(id) = action.id.strip_prefix("dismiss:") {
+                if let Some(id) = pressed_id(&action.id, "dismiss:") {
                     drop_check_note(&json!(id))
                 } else if action.id == "history-totals" {
                     load_totals();
@@ -1476,7 +1509,7 @@ impl panel::Guest for Print {
                             page.saturating_add(1)
                         }),
                     )
-                } else if let Some(id) = action.id.strip_prefix("select:") {
+                } else if let Some(id) = pressed_id(&action.id, "select:") {
                     // Selection only; no request is sent to the Print service.
                     let fleet = load("printers");
                     let known = fleet
@@ -1500,7 +1533,7 @@ impl panel::Guest for Print {
                             page.saturating_add(1)
                         }),
                     )
-                } else if let Some(id) = action.id.strip_prefix("dispatch:") {
+                } else if let Some(id) = pressed_id(&action.id, "dispatch:") {
                     let params = json!({"queue": id});
                     let challenge = load(&challenge_key("dispatch", &params));
                     let params = json!({"queue": id, "printer": challenge["printer"], "job": challenge["job"]});
@@ -1520,9 +1553,9 @@ impl panel::Guest for Print {
                             .to_string(),
                         )
                     }
-                } else if let Some(id) = action.id.strip_prefix("remove:") {
+                } else if let Some(id) = pressed_id(&action.id, "remove:") {
                     execute("queue-remove", &json!({"queue": id})).map(|_| ())
-                } else if let Some(id) = action.id.strip_prefix("up:") {
+                } else if let Some(id) = pressed_id(&action.id, "up:") {
                     let queue = api("/api/v1/queue", false, false)?;
                     let position = queue
                         .as_array()
@@ -1699,7 +1732,7 @@ impl panel::Guest for Print {
             let note: String = note.chars().take(1100).collect();
             items.push(text(format!("{name}: {note}")));
             items.push(button(
-                &format!("dismiss:{id}"),
+                &button_id("dismiss:", id),
                 &format!("Dismiss the message for {name}"),
                 true,
             ));
@@ -1868,6 +1901,8 @@ mod tests {
         static HUNG: RefCell<Option<String>> = const { RefCell::new(None) };
         // While set, every request takes so long that the call's drawing time is used up.
         static SLOW: RefCell<bool> = const { RefCell::new(false) };
+        // While set, the small service queues one job with this id.
+        static QUEUED: RefCell<Option<String>> = const { RefCell::new(None) };
         static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
         static REQUESTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
@@ -3070,7 +3105,14 @@ mod tests {
             json!({"id": "review", "summary": "Fresh review", "observed": {},
                 "expires_at": now() + 600, "printer": body["printer"], "action": action, "job": job})
         };
+        let queued = QUEUED.with(|v| v.borrow().clone());
         let value = match path {
+            "/api/v1/queue" if queued.is_some() => {
+                json!([{"id": queued, "job": "job", "target": "any"}])
+            }
+            "/api/v1/queue/proposals" if queued.is_some() => {
+                json!([{"id": queued, "printer": "shelf"}])
+            }
             _ if path.starts_with("/api/v1/history?") => json!([]),
             "/api/v1/printers" => fleet(),
             "/api/v1/queue" => json!([
@@ -3085,6 +3127,8 @@ mod tests {
             _ if path.starts_with("/api/v1/queue/") && path.ends_with("/confirmations") => {
                 review(&json!("start"), json!("job"))
             }
+            // A queued job was moved or removed.
+            _ if path.starts_with("/api/v1/queue/") => json!({}),
             _ => panic!("unexpected request: {path}"),
         };
         reply(200, value.to_string().as_bytes())
@@ -3613,6 +3657,116 @@ mod tests {
         press("dispatch:entry/1");
         EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&[][..])));
         EXECUTED.with(|v| *v.borrow_mut() = None);
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    fn button_ids(items: &[panel::Item]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                panel::Item::Button(b) => Some(b.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn id_after(items: &[panel::Item], prefix: &str, id: &str) -> String {
+        let wanted = button_id(prefix, id);
+        assert!(button_ids(items).contains(&wanted), "{prefix}{id}");
+        wanted
+    }
+
+    #[test]
+    fn a_long_printer_id_does_not_stop_the_panel_being_drawn() {
+        use panel::Guest;
+        for length in [56, 57, 58, 200] {
+            fresh_panel();
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            let long = "p".repeat(length);
+            save(
+                "printers",
+                &json!([{"id": "bench", "state": "idle"}, {"id": long, "state": "idle"}]),
+            )
+            .unwrap();
+            keep_check_note(&long, "Check the printer.").unwrap();
+            let items = Print::render();
+            assert!(
+                button_ids(&items).iter().all(|id| id.len() <= 64),
+                "{length}"
+            );
+            press(&id_after(&items, "select:", &long));
+            assert_eq!(load("printer"), long, "{length}");
+            press(&id_after(&items, "dismiss:", &long));
+            assert_eq!(load("check_first"), json!({}), "{length}");
+            HUNG.with(|v| *v.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn a_long_queue_id_does_not_stop_the_panel_being_drawn() {
+        use panel::Guest;
+        for length in [55, 56, 62, 200] {
+            fresh_panel();
+            let long = "q".repeat(length);
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            QUEUED.with(|v| *v.borrow_mut() = Some(long.clone()));
+            EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+            let items = refresh();
+            assert!(
+                button_ids(&items).iter().all(|id| id.len() <= 64),
+                "{length}"
+            );
+            press(&id_after(&items, "dispatch:", &long));
+            EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&["dispatch".into()][..])));
+            let url = format!("local:dutchman-print/api/v1/queue/{long}");
+            REQUESTS.with(|v| v.borrow_mut().clear());
+            press(&id_after(&items, "up:", &long));
+            assert_eq!(requests().last(), Some(&format!("{url}/move")), "{length}");
+            REQUESTS.with(|v| v.borrow_mut().clear());
+            press(&id_after(&items, "remove:", &long));
+            assert_eq!(requests(), [url], "{length}");
+            EXECUTED.with(|v| *v.borrow_mut() = None);
+            QUEUED.with(|v| *v.borrow_mut() = None);
+            HUNG.with(|v| *v.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn no_more_than_sixteen_printers_keep_a_message() {
+        fresh_panel();
+        for n in 0..=CHECK_NOTES {
+            keep_check_note(&format!("p{n}"), "Check the printer.").unwrap();
+        }
+        let notes = load("check_first");
+        assert_eq!(notes.as_object().unwrap().len(), CHECK_NOTES);
+        assert!(notes[format!("p{CHECK_NOTES}")].is_null());
+        // A printer already listed still gets its newest message.
+        keep_check_note("p0", "Check the printer again.").unwrap();
+        assert_eq!(load("check_first")["p0"], "Check the printer again.");
+    }
+
+    #[test]
+    fn a_message_to_check_a_printer_is_shown_once() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        let note = "Check the printer before you do anything else.";
+        keep_check_note("bench", note).unwrap();
+        for (error, shown) in [
+            (note.to_string(), 1),
+            (format!("limit: {note}"), 1),
+            ("Another failure.".to_string(), 2),
+        ] {
+            save("error", &json!(error)).unwrap();
+            let items = Print::render();
+            let count = items
+                .iter()
+                .filter(|item| {
+                    matches!(item, panel::Item::Text(t)
+                        if t.text.contains(note) || t.text == "Another failure.")
+                })
+                .count();
+            assert_eq!(count, shown, "{error}");
+        }
         HUNG.with(|v| *v.borrow_mut() = None);
     }
 }
