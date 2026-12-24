@@ -221,3 +221,15 @@ Each entry records the section, question, and this reference host's choice.
     compilation of the current Fusion component exceeded 60 seconds in smoke.
     Parallel compilation keeps the existing 60-second deadline and 16 MiB cap;
     the compiler pool is bounded independently of Wasm execution.
+24. **6.4a / 6.7a — Stop and Cancel go first.**
+    The text host runs one panel call at a time, except for Stop and Cancel. When
+    such a press waits behind a call for more than 2 seconds, the host drops that
+    call, or lets it go on in the background if it has sent a non-GET request or
+    queued an action from its handler; drawing (render and markers) is always
+    droppable, and actions always go on. What a handler in the background queues
+    is not run, unless it is Stop or Cancel. Two calls can then save to the store
+    at once: each writes single keys and keeps reading the values it began with.
+    `executed` for Stop and Cancel is delivered last, when no call is under way.
+    Presses typed earlier are discarded and named. A handler that queued a
+    machine action is not drawn before the confirmation. The desktop host's
+    queueing is not covered here.

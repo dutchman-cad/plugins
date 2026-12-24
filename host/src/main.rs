@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use dutchman_plugins::{manifest::Manifest, runtime::Plugin};
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, sync::Arc};
 mod paths;
 #[derive(Parser)]
 #[command(about = "A standalone SolidCraft component plugin reference host")]
@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
             let mut plugin = Plugin::load(&folder(plugin), cli.yes, false).await?;
             plugin.settings = settings;
             if plugin.manifest.world.as_deref() == Some("panel-plugin") && entry.is_none() {
-                plugin.panel(cli.port).await?;
+                Arc::new(plugin).panel(cli.port).await?;
             } else {
                 let entry = entry.context("Entry required")?;
                 let supplied = json.unwrap_or_else(|| "{}".into());
@@ -180,7 +180,7 @@ async fn main() -> Result<()> {
         Command::Panel { plugin } => {
             let mut plugin = Plugin::load(&folder(plugin), cli.yes, false).await?;
             plugin.settings = settings;
-            plugin.panel(cli.port).await?;
+            Arc::new(plugin).panel(cli.port).await?;
         }
     }
     Ok(())

@@ -41,6 +41,8 @@ fn api(path: &str, post: bool, mesh: bool) -> Result<Value, E> {
 const NO_REPLY: &str =
     "The print service did not answer. Check that it is running. Printer status here may be old.";
 const NO_ACTION_REPLY: &str = "Check the printer before you do anything else: the print service did not answer, so this command may or may not have reached it. To stop a print now, use the printer's own controls.";
+const SELECTION_CHANGED: &str =
+    "The selected printer changed since the panel was drawn. Read the panel, then press again.";
 const UNKNOWN_OUTCOME: &str = "Check the printer before you do anything else: this command may or may not have reached it. To stop a print now, use the printer's own controls.";
 const CHECK_FIRST: &str = "Check the printer before you do anything else";
 /// Most printers whose message is kept.
@@ -304,6 +306,8 @@ fn checked_upload(status: u16, value: Value) -> Result<Value, E> {
 }
 
 fn printers() -> Result<Value, E> {
+    // Set before the read too: the host may drop it to let a Stop go first.
+    let _ = save("stale", &json!(true));
     let result = read_printers();
     // While true, the saved states may be old, so Stop stays offered whatever they say.
     let _ = save("stale", &json!(result.is_err()));
@@ -1724,6 +1728,10 @@ impl panel::Guest for Print {
                                 saved?;
                             }
                         }
+                        // A JSON event may give the count as a number.
+                        panel::Value::Number(n) if key == "copies" => {
+                            save(key, &json!(n.to_string()))?
+                        }
                         _ => {}
                     }
                 }
@@ -1821,6 +1829,15 @@ impl panel::Guest for Print {
                     .map(|_| ())
                 } else if let Some(id) = action.id.strip_prefix(waiting_jobs::PREFIX) {
                     waiting_jobs::add(id)
+                } else if unseen && ["queue-this", "slice", "check"].contains(&action.id.as_str()) {
+                    // These use the selected printer. The drawing that shows it never came.
+                    let listed = load("printers")
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|p| p["id"] == drawn));
+                    if listed {
+                        save("printer", &drawn)?;
+                    }
+                    Err(invalid(SELECTION_CHANGED))
                 } else if action.id == "queue-this" || action.id == "queue-any" {
                     let target = if action.id == "queue-this" {
                         load("printer")
@@ -1853,9 +1870,7 @@ impl panel::Guest for Print {
                                 let _ = review("stop", &params);
                             }
                         }
-                        return Err(invalid(
-                            "The selected printer changed since the panel was drawn. Read the panel, then press again.",
-                        ));
+                        return Err(invalid(SELECTION_CHANGED));
                     }
                     let fleet = load("printers");
                     let selected = load("printer");
@@ -3629,6 +3644,17 @@ mod tests {
         add("2");
         assert_eq!(load("copies"), "1");
         assert!(load("error").is_null());
+        // A JSON event's number is the count, not the one typed before. Only a count above
+        // one makes the panel report a reply with a single entry.
+        answer(201, &json!({"id": "c"}));
+        Print::handle(panel::Event::Action(panel::Action {
+            id: "queue-any".into(),
+            inputs: vec![("copies".into(), panel::Value::Number(3.0))],
+            camera: None,
+        }))
+        .unwrap();
+        let error = load("error");
+        assert!(error.as_str().unwrap().contains("not 3"), "{error}");
         PANEL_MOCK.with(|v| *v.borrow_mut() = false);
     }
 
@@ -4548,6 +4574,28 @@ mod tests {
         assert_eq!(executed(), ["stop"]);
         EXECUTED.with(|v| *v.borrow_mut() = None);
         HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn slice_check_and_queue_do_not_use_a_printer_that_was_never_drawn() {
+        use panel::Guest;
+        for id in ["queue-this", "slice", "check"] {
+            fresh_panel();
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            Print::render();
+            assert_eq!(load("drawn"), "bench");
+            // Chosen, but the drawing that would show it never reached the screen.
+            press("select:shelf");
+            press(id);
+            assert_eq!(load("error"), SELECTION_CHANGED, "{id}");
+            assert_eq!(load("printer"), "bench", "{id}");
+            // The next press acts on the printer the person sees. This mock takes no upload and no check.
+            if id == "queue-this" {
+                press(id);
+                assert_ne!(load("error"), SELECTION_CHANGED, "{id}");
+            }
+            HUNG.with(|v| *v.borrow_mut() = None);
+        }
     }
 
     #[test]
