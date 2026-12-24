@@ -107,7 +107,9 @@ jobs:
           cargo clippy --locked --release --target wasm32-wasip2 -p dutchman-importer-common -- -D warnings
       - name: Test host
         if: matrix.check == 'test'
-        run: cargo test --locked --release
+        run: |
+          cargo test --locked --release
+          cargo test --locked --release -p dutchman-print-plugin
       - name: Build components and enforce the 16 MiB cap
         if: matrix.check == 'components'
         run: ./scripts/build-plugins.sh
