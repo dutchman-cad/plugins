@@ -129,7 +129,8 @@
       "name": "queue-add",
       "label": "Add to queue",
       "kind": "action",
-      "effect": "read"
+      "effect": "read",
+      "params": "job: id, target: any or printer id, copies: 1 to 100 (default 1)"
     },
     {
       "name": "queue-remove",

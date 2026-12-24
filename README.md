@@ -166,7 +166,7 @@ reads components from `CARGO_TARGET_DIR` (default `./target`), with Cargo's defa
 job count. Local queued builds continue to use three jobs.
 
 `python3 tests/print_e2e.py` runs additional smoke tests against the real
-Dutchman Print companion pinned by CI at `PRINT_REV=0cb3a9f6e5ae1bde14624aece850cdc457731ae6`.
+Dutchman Print companion pinned by CI at `PRINT_REV=8c88f9e5fc719ca57f99211a9e1ee95ea8926195`.
 It prepares a synthetic mesh with the built-in simulated backend (no slicer needed),
 checks separate Bed is clear and Print challenges, verifies printing, then uses a
 printer-level Stop challenge and checks cancellation and replay refusal. It also checks
@@ -288,8 +288,14 @@ reads; it never sends a machine action, and every action stays in the reviewed f
 Printers are paged in groups of 20.
 
 The panel's Farm queue adds a prepared job for the selected printer or any compatible
-printer. Rows show FIFO position, job name, target, proposed printer and refusal reasons,
-with Remove and Move up controls. Proposals are advisory and start nothing. Dispatch
+printer. **copies** takes a number from 1 to 100 (1 unless you change it). More than one
+needs a companion with copy support; an older one adds nothing and the panel says so. Copies
+start nothing: each needs its own dispatch and bed check. Rows show FIFO position, job name,
+target, proposed printer and refusal reasons, with Remove and Move up controls. When the
+companion sends them, rows also show the copy number, the estimated time and whether the
+entry may have been started or waits for a bed check. When the companion notes what it
+assumed or did not check about a file, the panel shows the note before Print and Dispatch.
+If a queue request gets no answer, the panel leaves the queue alone until the next refresh. Proposals are advisory and start nothing. Dispatch
 appears only with a proposed printer and shows a fresh Start summary for personal
 approval, using the same physical confirmation flow as Print. Bed clearance needs its
 own separate approval. Each challenge is sent once; dispatch is never retried. A press
@@ -307,7 +313,7 @@ finished, stopped, cancelled, failed and unknown-outcome jobs, and print time. I
 only when you press the button. Numbers the service does not send are left out, and the line
 says why when there are no totals. Filament totals are not supported yet.
 
-The read entries `queue`, `queue-add` (`job`, `target`), `queue-remove` (`queue`) and
+The read entries `queue`, `queue-add` (`job`, `target`, `copies`), `queue-remove` (`queue`) and
 `queue-move` (`queue`, zero-based `position`) also expose queue management.
 For dispatch, call `review` with `action: "dispatch"`, `queue` and the proposed `printer`.
 Then call the physical `dispatch` entry with that queue id, the returned printer and

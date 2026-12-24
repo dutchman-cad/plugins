@@ -86,7 +86,7 @@ class PrintSmoke(unittest.TestCase):
                     return self.reply(500, {"error": case.saved_files_error})
                 if case.error:
                     return self.reply(503, {"error": case.error})
-                if self.path == "/api/v1/queue":
+                if urlsplit(self.path).path == "/api/v1/queue":
                     return self.reply(200, case.queue)
                 if self.path == "/api/v1/queue/proposals":
                     return self.reply(200, [{"id": e["id"], "printer": None if e["attempted"] or case.needs_clearing else "bench",

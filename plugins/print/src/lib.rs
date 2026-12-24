@@ -8,6 +8,7 @@ use solidcraft::plugin::{host, net, store};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use tests::{host, net, store};
+mod queue_view;
 struct Print;
 fn invalid(s: impl ToString) -> E {
     E::Invalid(s.to_string())
@@ -70,6 +71,42 @@ const REVIEW_FIRST: &str =
 const NOT_OFFERED: &str = "Nothing was dispatched: this job had no Dispatch button yet. Read the panel, then press Dispatch again.";
 const NOT_READ: &str =
     "Not read: the print service is slow or did not answer. It is read again at the next refresh.";
+const NO_COPIES: &str = "This version of Dutchman Print does not support copies yet. Nothing was added. Update Dutchman Print, or set copies to 1.";
+const QUEUE_SILENT: &str =
+    "The print service did not answer about the queue. It is read again at the next refresh.";
+/// After an unanswered queue request the queue is left alone until a refresh, so that
+/// drawing the panel, Stop included, does not wait for it again after every press.
+fn note_silence(error: &E) {
+    if matches!(error, E::Failed(s) if s == NO_REPLY || s == NO_ADD_REPLY || s == NO_CHANGE_REPLY) {
+        let _ = save("queue_silent", &json!(true));
+    }
+}
+fn queue_read(path: &str) -> Result<Value, E> {
+    if load("queue_silent") == true {
+        return Err(E::Failed(QUEUE_SILENT.into()));
+    }
+    let result = draw_read(path);
+    if let Err(error) = &result {
+        note_silence(error);
+    }
+    result
+}
+/// What the service assumed or did not check about a job, as cleaned plain text.
+fn job_note(job: &Value) -> Option<String> {
+    let note = service_text(job["estimate"]["note"].as_str()?);
+    (!note.is_empty()).then(|| format!("Note from Print: {note}"))
+}
+/// The note of the job a dispatch review is bound to, which the panel has not read yet.
+fn dispatch_note(challenge: &Value) -> Option<String> {
+    let id = challenge["job"].as_str()?;
+    match queue_read(&format!("/api/v1/jobs/{}", encode(id))) {
+        Ok(job) => job_note(&job),
+        Err(_) => Some(
+            "Print's notes about this job could not be read. Read the review below before you dispatch."
+                .into(),
+        ),
+    }
+}
 /// The host's two transport failures: no reply came back.
 fn unanswered(error: &E) -> bool {
     match error {
@@ -153,24 +190,44 @@ fn draw_read(path: &str) -> Result<Value, E> {
     }
     api(path, false, false)
 }
-/// A queue change. A reply that does not say what happened says to look before repeating it.
+/// Sends a queue change. A reply that does not say what happened says to look before
+/// repeating it.
+fn queue_send(
+    path: &str,
+    method: net::Method,
+    body: Option<&Value>,
+    silent: &str,
+) -> Result<(u16, Value), E> {
+    request_method(path, method, false, body).map_err(|error| {
+        if unanswered(&error) {
+            E::Failed(silent.into())
+        } else if matches!(error, E::Invalid(_)) {
+            check_queue(error)
+        } else {
+            error
+        }
+    })
+}
+fn check_queue(error: E) -> E {
+    E::Failed(format!("{} {CHECK_QUEUE}", message(error)))
+}
+fn queue_reply(status: u16, value: Value) -> Result<Value, E> {
+    checked(status, value).map_err(|error| {
+        if status >= 500 {
+            check_queue(error)
+        } else {
+            error
+        }
+    })
+}
 fn queue_write(
     path: &str,
     method: net::Method,
     body: Option<&Value>,
     silent: &str,
 ) -> Result<Value, E> {
-    let check = |error: E| E::Failed(format!("{} {CHECK_QUEUE}", message(error)));
-    let (status, value) = request_method(path, method, false, body).map_err(|error| {
-        if unanswered(&error) {
-            E::Failed(silent.into())
-        } else if matches!(error, E::Invalid(_)) {
-            check(error)
-        } else {
-            error
-        }
-    })?;
-    checked(status, value).map_err(|error| if status >= 500 { check(error) } else { error })
+    let (status, value) = queue_send(path, method, body, silent)?;
+    queue_reply(status, value)
 }
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 fn decode_response(status: u16, body: &[u8]) -> Result<(u16, Value), E> {
@@ -539,14 +596,26 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
                     "No prepared job is selected. Slice the selection first.",
                 ));
             }
-            return queue_write(
+            let count = queue_view::copies(&params["copies"]).map_err(invalid)?;
+            let mut body = json!({
+                "job": job, "target": params.get("target").cloned().unwrap_or(json!("any"))
+            });
+            // Left out for one copy: an older service refuses fields it does not know.
+            if count > 1 {
+                body["copies"] = json!(count);
+            }
+            let (status, value) = queue_send(
                 "/api/v1/queue",
                 net::Method::Post,
-                Some(&json!({
-                    "job": job, "target": params.get("target").cloned().unwrap_or(json!("any"))
-                })),
+                Some(&body),
                 NO_ADD_REPLY,
-            );
+            )?;
+            if count > 1 && status == 422 {
+                return Err(E::Failed(NO_COPIES.into()));
+            }
+            let added = queue_reply(status, value)?;
+            queue_view::check_added(count, &added).map_err(E::Failed)?;
+            return Ok(added);
         }
         "queue-remove" => {
             let path = format!("/api/v1/queue/{}", encode(queue_id(params)?));
@@ -934,6 +1003,11 @@ fn reviewed_button_params(
                 }
             }
         }
+        if entry == "dispatch"
+            && let Some(note) = dispatch_note(&challenge)
+        {
+            items.push(text(note));
+        }
         if let Some(summary) = challenge["summary"].as_str() {
             items.push(text(summary.into()));
         }
@@ -1055,7 +1129,7 @@ fn service_text(text: &str) -> String {
     const LONGEST: usize = 900;
     let text: String = text
         .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
+        .filter(|c| *c == '\n' || !queue_view::hidden(*c))
         .collect();
     let text = text.trim();
     let mut kept: String = text.chars().take(LONGEST).collect();
@@ -1313,8 +1387,8 @@ fn farm_line(p: &Value, proposed: Option<&str>) -> String {
 /// Read-only farm overview: one line and one select button per printer. It only reads.
 fn render_overview(items: &mut Vec<panel::Item>, fleet: &[Value], selected: &Value) {
     items.push(panel::Item::Heading("Farm overview".into()));
-    let queue = draw_read("/api/v1/queue");
-    let proposed = draw_read("/api/v1/queue/proposals");
+    let queue = queue_read("/api/v1/queue?details=true");
+    let proposed = queue_read("/api/v1/queue/proposals");
     let entries = queue.as_ref().ok().and_then(Value::as_array);
     let proposals = proposed.as_ref().ok().and_then(Value::as_array);
     if entries.is_none() || proposals.is_none() {
@@ -1345,9 +1419,14 @@ fn render_overview(items: &mut Vec<panel::Item>, fleet: &[Value], selected: &Val
                     .and_then(|n| entries.map(|list| &list[n]))
                     .and_then(|e| e["job"].as_str())
                     .unwrap_or("");
-                let name = draw_read(&format!("/api/v1/jobs/{}", encode(source)))
-                    .ok()
-                    .and_then(|j| j["name"].as_str().map(short))
+                let name = position
+                    .and_then(|n| entries.and_then(|list| list.get(n)))
+                    .and_then(|e| e["name"].as_str().map(short))
+                    .or_else(|| {
+                        queue_read(&format!("/api/v1/jobs/{}", encode(source)))
+                            .ok()
+                            .and_then(|j| j["name"].as_str().map(short))
+                    })
                     .unwrap_or_else(|| short(source));
                 match position {
                     Some(n) => format!("queue #{} {name}", n + 1),
@@ -1384,6 +1463,53 @@ fn render_overview(items: &mut Vec<panel::Item>, fleet: &[Value], selected: &Val
         ));
     }
 }
+/// One queue row. Older services send no details, so the job is asked for its name.
+fn queue_line(position: usize, entry: &Value, proposal: &Value, fleet: &[Value]) -> String {
+    let printer = |id: &str| queue_view::plain(&printer_name(fleet, id), 80);
+    let copy = queue_view::copy_of(entry);
+    let source = entry["job"].as_str().unwrap_or("");
+    let name = entry["name"].as_str().map(str::to_string).or_else(|| {
+        queue_read(&format!("/api/v1/jobs/{}", encode(source)))
+            .ok()
+            .and_then(|j| j["name"].as_str().map(str::to_string))
+    });
+    let name = queue_view::plain(
+        queue_view::part_name(name.as_deref().unwrap_or(source), copy),
+        120,
+    );
+    let mut line = format!(
+        "{}. {} — target: {} — proposed printer: {}",
+        position.saturating_add(1),
+        name,
+        entry["target"]
+            .as_str()
+            .filter(|t| *t != "any")
+            .map(printer)
+            .unwrap_or_else(|| "any".into()),
+        proposal["printer"]
+            .as_str()
+            .map(printer)
+            .unwrap_or_else(|| "none".into())
+    );
+    if let Some((number, of)) = copy {
+        line.push_str(&format!(" — copy {number} of {of}"));
+    }
+    if let Some(seconds) = entry["estimate_seconds"].as_u64() {
+        line.push_str(&format!(
+            " — estimated {}",
+            estimate_text(&json!({"seconds": seconds}))
+        ));
+    }
+    if entry["maybe_started"] == true {
+        line.push_str(" — state: may have been started");
+    } else if let Some(id) = entry["bed_check"].as_str() {
+        line.push_str(&format!(
+            " — state: waiting for a bed check on {}",
+            printer(id)
+        ));
+    }
+    line
+}
 /// `offered` gets the proposed printer of each queued job that has a Dispatch button.
 fn render_farm(
     items: &mut Vec<panel::Item>,
@@ -1394,6 +1520,18 @@ fn render_farm(
 ) {
     items.push(panel::Item::Heading("Farm queue".into()));
     let ready = job["state"] == "ready";
+    items.push(panel::Item::TextInput(panel::TextInput {
+        id: "copies".into(),
+        label: "copies (1 to 100)".into(),
+        value: load("copies")
+            .as_str()
+            .unwrap_or("1")
+            .chars()
+            .take(8)
+            .collect(),
+        multiline: false,
+        max_chars: 8,
+    }));
     items.push(button(
         "queue-this",
         "Queue for this printer",
@@ -1401,8 +1539,8 @@ fn render_farm(
     ));
     items.push(button("queue-any", "Queue for any printer", ready));
     let result = (|| -> Result<(), E> {
-        let queue = draw_read("/api/v1/queue")?;
-        let proposals = draw_read("/api/v1/queue/proposals")?;
+        let queue = queue_read("/api/v1/queue?details=true")?;
+        let proposals = queue_read("/api/v1/queue/proposals")?;
         let entries = queue
             .as_array()
             .ok_or_else(|| invalid("Print service sent an unreadable queue. Refresh the panel."))?;
@@ -1420,39 +1558,16 @@ fn render_farm(
             let id = entry["id"].as_str().ok_or_else(|| {
                 invalid("Print service sent an unreadable queued job. Refresh the panel.")
             })?;
-            let source = entry["job"].as_str().unwrap_or("");
-            let original = draw_read(&format!("/api/v1/jobs/{}", encode(source)));
-            let name = original
-                .as_ref()
-                .ok()
-                .and_then(|j| j["name"].as_str())
-                .unwrap_or(source);
             let proposal = proposals
                 .iter()
                 .find(|p| p["id"] == id)
                 .unwrap_or(&Value::Null);
-            items.push(text(format!(
-                "{}. {} — target: {} — proposed printer: {}",
-                position + 1,
-                name,
-                entry["target"]
-                    .as_str()
-                    .map(|t| if t == "any" {
-                        t.into()
-                    } else {
-                        printer_name(fleet, t)
-                    })
-                    .unwrap_or_else(|| "any".into()),
-                proposal["printer"]
-                    .as_str()
-                    .map(|id| printer_name(fleet, id))
-                    .unwrap_or_else(|| "none".into())
-            )));
+            items.push(text(queue_line(position, entry, proposal, fleet)));
             for reason in [entry["reason"].as_str(), proposal["reason"].as_str()]
                 .into_iter()
                 .flatten()
             {
-                items.push(text(reason.chars().take(1024).collect()));
+                items.push(text(service_text(reason)));
             }
             // A reason alone is not a reservation: a Start that was not sent leaves one.
             if entry["attempted"] == true {
@@ -1537,6 +1652,11 @@ impl panel::Guest for Print {
         }
         let urgent = matches!(&event, panel::Event::Action(a) if must_go_out(&a.id));
         let totals_only = matches!(&event, panel::Event::Action(a) if a.id == "history-totals");
+        let queue_press = matches!(&event, panel::Event::Action(a)
+            if a.id.starts_with("queue-") || a.id.starts_with("remove:") || a.id.starts_with("up:"));
+        if matches!(event, panel::Event::Opened | panel::Event::Refresh) {
+            let _ = save("queue_silent", &Value::Null);
+        }
         let result = match event {
             panel::Event::Opened | panel::Event::Refresh => printers().map(|_| ()),
             panel::Event::Action(action) => (|| {
@@ -1571,7 +1691,7 @@ impl panel::Guest for Print {
                             }
                         }
                         panel::Value::Text(s)
-                            if ["printer_profile", "print_profile", "filament_profile"]
+                            if ["printer_profile", "print_profile", "filament_profile", "copies"]
                                 .contains(&key.as_str())
                                 // Every press sends every field. One shown shortened keeps its value.
                                 && *s != profile_shown(key) =>
@@ -1677,7 +1797,17 @@ impl panel::Guest for Print {
                     )
                     .map(|_| ())
                 } else if action.id == "queue-this" || action.id == "queue-any" {
-                    execute("queue-add", &json!({"target": if action.id == "queue-this" { load("printer") } else { json!("any") }})).map(|_| ())
+                    let target = if action.id == "queue-this" {
+                        load("printer")
+                    } else {
+                        json!("any")
+                    };
+                    execute(
+                        "queue-add",
+                        &json!({"target": target, "copies": load("copies")}),
+                    )?;
+                    // The next part starts at one copy again.
+                    save("copies", &json!("1"))
                 } else if ["print", "cancel", "pause", "resume", "clear", "stop"]
                     .contains(&action.id.as_str())
                 {
@@ -1759,6 +1889,9 @@ impl panel::Guest for Print {
             },
             _ => Ok(()),
         };
+        if queue_press && let Err(error) = &result {
+            note_silence(error);
+        }
         // Reading totals leaves an earlier error message on the panel.
         if totals_only && result.is_ok() {
             return Ok(());
@@ -1934,6 +2067,8 @@ impl panel::Guest for Print {
                 "Estimate: {}",
                 estimate_text(&job["estimate"])
             )));
+            // Shown before Print: what the service assumed or did not check.
+            items.extend(job_note(&job).map(text));
         }
         items.push(button("slice", "Slice selection", current.is_some()));
         reviewed_button(
@@ -2143,6 +2278,7 @@ mod tests {
                             "job": if path.contains("/queue/") { json!("job") } else { body["job"].clone() }})
                     }
                     "/api/v1/queue"
+                    | "/api/v1/queue?details=true"
                     | "/api/v1/queue/proposals"
                     | "/api/v1/history?printer=bench&limit=5" => {
                         assert!(matches!(req.method, Method::Get));
@@ -3269,6 +3405,24 @@ mod tests {
         assert_eq!(encode("entry/one &+"), "entry%2Fone%20%26%2B");
     }
 
+    /// A fresh panel with a prepared job on an idle or printing printer.
+    fn queue_panel(state: &str) {
+        VALUES.with(|v| v.borrow_mut().clear());
+        REPLIES.with(|v| v.borrow_mut().clear());
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = true);
+        save("printer", &json!("bench")).unwrap();
+        save(
+            "printers",
+            &json!([{"id": "bench", "name": "Bench", "state": state}]),
+        )
+        .unwrap();
+        save(
+            "job",
+            &json!({"id": "job", "printer": "bench", "state": "ready"}),
+        )
+        .unwrap();
+    }
     /// A small service: one printing printer, one idle one and two queued jobs.
     fn routed(hung: &str, req: &net::Request) -> Result<net::Response, E> {
         let path = req.url.strip_prefix("local:dutchman-print").unwrap();
@@ -3285,7 +3439,7 @@ mod tests {
         };
         let queued = QUEUED.with(|v| v.borrow().clone());
         let value = match path {
-            "/api/v1/queue" if queued.is_some() => {
+            "/api/v1/queue" | "/api/v1/queue?details=true" if queued.is_some() => {
                 json!([{"id": queued, "job": "job", "target": "any"}])
             }
             "/api/v1/queue/proposals" if queued.is_some() => {
@@ -3293,7 +3447,7 @@ mod tests {
             }
             _ if path.starts_with("/api/v1/history?") => json!([]),
             "/api/v1/printers" => fleet(),
-            "/api/v1/queue" => json!([
+            "/api/v1/queue" | "/api/v1/queue?details=true" => json!([
                 {"id": "entry/1", "job": "job", "target": "any"},
                 {"id": "entry/2", "job": "job", "target": "any"}
             ]),
@@ -3334,6 +3488,161 @@ mod tests {
                 .push_back(reply(status, value.to_string().as_bytes()))
         });
     }
+    fn texts(items: &[panel::Item]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                panel::Item::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn stop_enabled(items: &[panel::Item]) -> bool {
+        items.iter().any(|item| {
+            matches!(item,
+            panel::Item::Button(b) if b.id == "stop" && b.enabled)
+        })
+    }
+
+    #[test]
+    fn copies_are_taken_only_from_1_to_100() {
+        for value in [json!(null), json!(""), json!(1), json!(" 1 ")] {
+            assert_eq!(queue_view::copies(&value), Ok(1), "{value}");
+        }
+        assert_eq!(queue_view::copies(&json!("3")), Ok(3));
+        assert_eq!(queue_view::copies(&json!(100)), Ok(100));
+        for value in [
+            json!(0),
+            json!("0"),
+            json!(101),
+            json!("101"),
+            json!(-1),
+            json!(2.5),
+            json!("2.5"),
+            json!("+3"),
+            json!("three"),
+            json!("99999999999999999999"),
+            json!([3]),
+            json!(true),
+        ] {
+            queue_panel("idle");
+            assert!(
+                execute("queue-add", &json!({"copies": value})).is_err(),
+                "{value}"
+            );
+            REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        }
+        // The service's replies for one copy and for three.
+        for (copies, response) in [
+            (1, json!({"id": "a"})),
+            (3, json!([{"id": "a"}, {"id": "b"}, {"id": "c"}])),
+        ] {
+            queue_panel("idle");
+            answer(201, &response.clone());
+            assert_eq!(
+                execute("queue-add", &json!({"copies": copies})).unwrap(),
+                response
+            );
+            REQUESTS.with(|v| assert_eq!(v.borrow().len(), 1));
+        }
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn an_older_service_never_adds_a_different_count_silently() {
+        for (status, response, expected) in [
+            (422, Value::Null, NO_COPIES),
+            (201, json!({"id": "a"}), "Only one entry was added, not 3"),
+            (201, json!([{"id": "a"}]), "reported 1"),
+            (201, json!({}), "did not say how many"),
+        ] {
+            queue_panel("idle");
+            answer(status, &response);
+            let error = message(execute("queue-add", &json!({"copies": 3})).unwrap_err());
+            assert!(error.contains(expected), "{error}");
+        }
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn a_typed_count_is_kept_when_refused_and_reset_when_added() {
+        use panel::Guest;
+        let add = |copies: &str| {
+            Print::handle(panel::Event::Action(panel::Action {
+                id: "queue-any".into(),
+                inputs: vec![("copies".into(), panel::Value::Text(copies.into()))],
+                camera: None,
+            }))
+            .unwrap();
+        };
+        queue_panel("idle");
+        add("101");
+        assert_eq!(load("copies"), "101");
+        assert!(load("error").as_str().unwrap().contains("from 1 to 100"));
+        REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        answer(201, &json!([{"id": "a"}, {"id": "b"}]));
+        add("2");
+        assert_eq!(load("copies"), "1");
+        assert!(load("error").is_null());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn queue_rows_show_details_and_fall_back_without_them() {
+        let fleet = vec![json!({"id": "bench", "name": "Bench"})];
+        queue_panel("idle");
+        let entry = json!({"id": "e", "job": "job", "target": "bench", "name": "Part, 2 of 5",
+            "copy": {"number": 2, "of": 5}, "estimate_seconds": 3720, "bed_check": "bench"});
+        assert_eq!(
+            queue_line(0, &entry, &Value::Null, &fleet),
+            "1. Part — target: Bench — proposed printer: none — copy 2 of 5 — estimated 1 h 2 min — state: waiting for a bed check on Bench"
+        );
+        let started = json!({"job": "job", "name": "Part", "maybe_started": true});
+        assert_eq!(
+            queue_line(1, &started, &json!({"printer": "bench"}), &fleet),
+            "2. Part — target: any — proposed printer: Bench — state: may have been started"
+        );
+        REQUESTS.with(|v| assert!(v.borrow().is_empty()));
+        // An older service: the job is asked for its name, and nothing else is shown.
+        answer(200, &json!({"name": "Old part"}));
+        let old = json!({"job": "job", "target": "any"});
+        assert_eq!(
+            queue_line(0, &old, &Value::Null, &fleet),
+            "1. Old part — target: any — proposed printer: none"
+        );
+        // Missing and wrongly typed fields are left out.
+        answer(404, &json!({}));
+        let odd = json!({"job": "job", "name": 7, "copy": {"number": 3, "of": 2},
+            "estimate_seconds": "soon", "maybe_started": "yes", "bed_check": 1});
+        assert_eq!(
+            queue_line(0, &odd, &json!({"printer": 2}), &fleet),
+            "1. job — target: any — proposed printer: none"
+        );
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn hostile_names_and_notes_are_plain_bounded_text() {
+        VALUES.with(|v| v.borrow_mut().clear());
+        let name = format!("<b>x</b>\n\u{1b}[2J\u{202e}{}", "n".repeat(5000));
+        let entry = json!({"job": "job", "name": name, "target": name, "bed_check": name});
+        let line = queue_line(0, &entry, &json!({"printer": name}), &[]);
+        assert!(line.starts_with("1. <b>x</b>[2Jnnn"), "{line}");
+        assert!(!line.chars().any(queue_view::hidden));
+        assert!(line.len() < 1000);
+        let note = job_note(&json!({"estimate": {"note": name}})).unwrap();
+        assert!(note.starts_with("Note from Print: <b>x</b>\n[2Jnnn"));
+        assert!(note.len() <= 4096);
+        assert!(!note.contains(['\u{1b}', '\u{202e}']));
+        for job in [
+            json!({}),
+            json!({"estimate": {"note": 4}}),
+            json!({"estimate": {"note": " \u{202e} "}}),
+        ] {
+            assert_eq!(job_note(&job), None);
+        }
+    }
+
     fn lose_reply() {
         REPLIES.with(|v| {
             v.borrow_mut()
@@ -3373,7 +3682,7 @@ mod tests {
     fn a_read_that_hangs_is_the_only_one_waited_for_and_stop_is_offered() {
         for hung in [
             "/api/v1/printers",
-            "/api/v1/queue",
+            "/api/v1/queue?details=true",
             "/api/v1/queue/proposals",
             "/api/v1/jobs/job",
             "/api/v1/confirmations",
@@ -3400,6 +3709,104 @@ mod tests {
             }
             HUNG.with(|v| *v.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn the_note_is_shown_before_print() {
+        use panel::Guest;
+        queue_panel("idle");
+        save(
+            "job",
+            &json!({"id": "job", "printer": "bench", "state": "ready",
+                "estimate": {"note": "Nozzle size was not checked."}}),
+        )
+        .unwrap();
+        let items = Print::render();
+        let note = items.iter().position(|item| {
+            matches!(item,
+            panel::Item::Text(t) if t.text == "Note from Print: Nozzle size was not checked.")
+        });
+        let print = items.iter().position(|item| {
+            matches!(item,
+            panel::Item::Button(b) if b.id == "print")
+        });
+        assert!(note.unwrap() < print.unwrap());
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn the_bound_jobs_note_is_shown_before_dispatch() {
+        for (status, expected) in [
+            (200, "Note from Print: Millimetres are assumed."),
+            (404, "Print's notes about this job could not be read."),
+        ] {
+            queue_panel("idle");
+            answer(
+                201,
+                &json!({"id": "c", "summary": "Start queued part?", "observed": {},
+                    "expires_at": now() + 600, "printer": "bench", "action": "start", "job": "bound"}),
+            );
+            answer(
+                status,
+                &json!({"estimate": {"note": "Millimetres are assumed."}}),
+            );
+            let mut items = vec![];
+            let params = json!({"queue": "entry", "printer": "bench"});
+            reviewed_button_params(
+                &mut items,
+                "dispatch",
+                "dispatch:entry",
+                "Dispatch",
+                true,
+                &params,
+            );
+            let shown = texts(&items);
+            assert!(shown[0].starts_with(expected), "{shown:?}");
+            assert_eq!(shown[1], "Start queued part?");
+            REQUESTS.with(|v| assert!(v.borrow()[1].ends_with("/api/v1/jobs/bound")));
+        }
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+    }
+
+    #[test]
+    fn a_hung_queue_request_does_not_hold_up_stop() {
+        use panel::Guest;
+        for hung in ["add", "list"] {
+            queue_panel("printing");
+            save(
+                &challenge_key("stop", &Value::Null),
+                &json!({"id": "c", "summary": "Stop Bench?", "printer": "bench", "expires_at": now() + 600}),
+            )
+            .unwrap();
+            REPLIES.with(|v| {
+                v.borrow_mut()
+                    .push_back(Err(E::Limit("Local request exceeded 20 seconds".into())))
+            });
+            if hung == "add" {
+                press("queue-any");
+                assert_eq!(load("error"), NO_ADD_REPLY);
+            } else {
+                assert!(stop_enabled(&Print::render()));
+            }
+            assert_eq!(load("queue_silent"), true);
+            REQUESTS.with(|v| v.borrow_mut().clear());
+            let items = Print::render();
+            assert!(stop_enabled(&items));
+            assert!(texts(&items).iter().any(|t| t == QUEUE_SILENT));
+            EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+            press("stop");
+            assert_eq!(
+                EXECUTED.with(|v| v.borrow_mut().take()),
+                Some(vec!["stop".to_string()])
+            );
+            assert!(stop_enabled(&Print::render()));
+            REQUESTS.with(|v| assert!(v.borrow().iter().all(|url| !url.contains("/queue"))));
+            // A refresh reads the queue again.
+            answer(200, &json!([{"id": "bench", "state": "printing"}]));
+            Print::handle(panel::Event::Refresh).unwrap();
+            assert!(load("queue_silent").is_null());
+        }
+        PANEL_MOCK.with(|v| *v.borrow_mut() = false);
     }
 
     #[test]
@@ -3988,7 +4395,7 @@ mod tests {
         // On screen: the printing printer.
         refresh();
         press("select:shelf");
-        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue".into()));
+        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue?details=true".into()));
         assert!(std::panic::catch_unwind(Print::render).is_err());
         HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
         REQUESTS.with(|v| v.borrow_mut().clear());
@@ -4125,7 +4532,7 @@ mod tests {
         // The other printer's drawing asked for its Stop review, then never reached the screen.
         press("select:shelf");
         review("stop", &action_params("stop")).unwrap();
-        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue".into()));
+        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue?details=true".into()));
         assert!(std::panic::catch_unwind(Print::render).is_err());
         assert_eq!(load("challenge_stop")["printer"], "shelf");
         press("stop");
