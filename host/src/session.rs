@@ -218,6 +218,11 @@ impl<'a, C: Calls> Session<'a, C> {
                     "Closed without the answer to {}. Check the printer before you do anything else.",
                     self.under_way()
                 ));
+                if let Some(stop) = &self.again {
+                    self.calls.warn(&format!(
+                        "{stop} was not sent. If the printer runs, stop it at the printer."
+                    ));
+                }
                 return Ok(true);
             }
             self.leaving = true;
@@ -296,10 +301,22 @@ impl<'a, C: Calls> Session<'a, C> {
             press(urgent.id.clone())
         };
         self.report_event(event).await;
+        if !overtakes || self.stop_waits() {
+            return;
+        }
+        // The plugin asks the service what a Stop would end before it asks for the Stop. The call
+        // under way threw that review away, so this press may only have read it again.
+        if !self.input.urgent_waits() {
+            self.report_event(press(urgent.id.clone())).await;
+        }
         // Nothing may have been running yet when the service was asked.
-        if overtakes && !self.waiting.iter().any(|(entry, _)| is_stop(entry)) {
+        if !self.stop_waits() {
             self.again = Some(urgent.id);
         }
+    }
+
+    fn stop_waits(&self) -> bool {
+        self.waiting.iter().any(|(entry, _)| is_stop(entry))
     }
 
     async fn report_event(&mut self, event: Event) {
@@ -540,7 +557,7 @@ impl<'a, C: Calls> Session<'a, C> {
     }
 }
 
-fn is_stop(entry: &str) -> bool {
+pub(crate) fn is_stop(entry: &str) -> bool {
     matches!(entry, "stop" | "cancel")
 }
 

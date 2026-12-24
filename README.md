@@ -262,7 +262,7 @@ running) shows the companion's reason under its row. Attention also marks the wi
 A Stop or Cancel press does not wait for a slow print service to finish a refresh or a
 drawing of the panel. After two seconds the terminal host drops that work and takes the press
 next; presses typed before it are not run, and the panel says which. Typing `stop` or `cancel`
-at a confirmation question answers "no" to it and presses that button next. A request that changes
+at a confirmation question, or just before one appears, answers "no" to it and presses that button next. A request that changes
 something, such as an upload, a queue change or a Start, is never cut off and never sent twice: it
 goes on while Stop or Cancel gets its own question and is sent at once. Other presses are refused
 until the answer has come; a script's lines keep their order. If Stop came before there was

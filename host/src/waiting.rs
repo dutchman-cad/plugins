@@ -151,10 +151,15 @@ impl Input {
 
     /// Asks for a physical confirmation. If a line was already asked for, the answer
     /// arrives there, so it is taken from there: two readers would race for it.
-    pub fn confirm(&mut self, action: &str) -> io::Result<String> {
+    /// `stop` says that the question itself is for a Stop or Cancel.
+    pub fn confirm(&mut self, action: &str, stop: bool) -> io::Result<String> {
         if let Some(line) = self.lines.arrived()? {
             // Typed before the question, so not an answer to it.
             self.keep(line);
+        }
+        // Nobody who has asked for a Stop is asked to start something first.
+        if let Some(urgent) = self.urgent.as_ref().filter(|_| !stop) {
+            return Ok(urgent.id.clone());
         }
         let answer = if self.lines.pending() {
             let mut output = terminal::output()?;
@@ -168,6 +173,10 @@ impl Input {
         // it is pressed next and asks its own question.
         self.press(&answer);
         Ok(answer)
+    }
+
+    pub fn urgent_waits(&self) -> bool {
+        self.urgent.is_some()
     }
 
     /// Holds a line read outside the panel loop. A Stop or Cancel press goes first.
@@ -240,5 +249,18 @@ mod tests {
         assert_eq!(urgent.id, "stop");
         assert_eq!(dropped, ["print"]);
         assert!(input.take_urgent().is_none());
+    }
+
+    /// Typed just before the question to a Start appears, a Stop is not kept waiting by it.
+    #[test]
+    fn a_stop_typed_before_a_question_answers_no_and_goes_first() {
+        let lines = Lines::typed(vec![(Duration::from_millis(100), "stop\n".into())]);
+        let mut input = Input::typed(lines, Duration::ZERO, true);
+        assert_eq!(input.next(Duration::from_millis(10)).unwrap(), None);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(input.confirm("Start printing", false).unwrap(), "stop");
+        // A second Start question is not asked either.
+        assert_eq!(input.confirm("Start printing", false).unwrap(), "stop");
+        assert_eq!(input.take_urgent().unwrap().0.id, "stop");
     }
 }

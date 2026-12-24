@@ -801,12 +801,8 @@ class PrintSmoke(unittest.TestCase):
         send, finish = self.pending_start()
         # The printer already runs the job, only the answer to Start is late.
         self.state = "printing"
-        # The first press may only read the review, as at any other time.
-        for _ in range(3):
-            send("stop")
-            if stopped.wait(5):
-                break
-        self.assertTrue(stopped.is_set(), "Stop waited for the answer to Start")
+        send("stop")
+        self.assertTrue(stopped.wait(15), "Stop waited for the answer to Start")
         self.assertFalse(self.release.is_set())
         self.release.set()
         output, errors = finish()

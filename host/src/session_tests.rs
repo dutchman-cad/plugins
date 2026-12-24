@@ -20,8 +20,9 @@ struct Fake {
     slow: HashMap<&'static str, Duration>,
     /// Entries that answer with a refusal.
     refused: HashSet<&'static str>,
-    /// Presses that ask for nothing the first time, as when nothing runs yet.
-    too_early: Mutex<HashSet<&'static str>>,
+    /// Presses that ask for nothing this many times: once while the plugin only reads what a Stop
+    /// would end, more often while nothing runs yet.
+    too_early: Mutex<HashMap<&'static str, usize>>,
     /// Questions answered with no.
     declined: HashSet<&'static str>,
     /// How drawings go, in order; the ones after them are fine.
@@ -53,7 +54,9 @@ impl Calls for Fake {
                 queued = ["stop", "pause"].map(|e| (e.into(), "{}".into())).to_vec();
             }
             Event::Action(action) => {
-                if self.too_early.lock().unwrap().remove(action.id.as_str()) {
+                let mut early = self.too_early.lock().unwrap();
+                if let Some(left) = early.get_mut(action.id.as_str()).filter(|n| **n > 0) {
+                    *left -= 1;
                     self.note(format!("nothing to {}", action.id));
                 } else {
                     queued.push((action.id, "{}".to_string()));
@@ -203,7 +206,7 @@ async fn a_stop_that_came_too_early_is_pressed_again_after_the_start() {
         if refused {
             fake.refused.insert("stop");
         } else {
-            fake.too_early.lock().unwrap().insert("stop");
+            fake.too_early.lock().unwrap().insert("stop", 2);
         }
         let log = typed(fake, true, &[(0, "print"), (200, "stop"), (0, "quit")]).await;
         let asked = if refused { 2 } else { 1 };
@@ -213,6 +216,32 @@ async fn a_stop_that_came_too_early_is_pressed_again_after_the_start() {
         let last = log.iter().rposition(|l| l == "run stop").unwrap();
         assert!(answered < last, "{log:?}");
     }
+}
+
+/// A Start makes the plugin forget what it knew of the running print, so the first press only
+/// reads that again.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_stop_press_asks_while_the_start_has_no_answer() {
+    for person in [true, false] {
+        let fake = slow_print();
+        fake.too_early.lock().unwrap().insert("stop", 1);
+        let log = typed(fake, person, &[(0, "print"), (200, "stop"), (0, "quit")]).await;
+        let answered = log.iter().position(|l| l == "answer print").unwrap();
+        assert_eq!(says(&log[..answered], "run stop"), 1, "{log:?}");
+        assert_eq!(says(&log, "ask stop"), 1, "{log:?}");
+        assert_eq!(says(&log, "run print"), 1, "{log:?}");
+        assert_eq!(says(&log, "pressed again now"), 0, "{log:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_at_once_names_a_stop_that_was_not_sent() {
+    let fake = slow_print();
+    fake.too_early.lock().unwrap().insert("stop", 2);
+    let lines = [(0, "print"), (200, "stop"), (0, "quit"), (0, "quit")];
+    let log = typed(fake, true, &lines).await;
+    assert_eq!(says(&log, "run stop"), 0, "{log:?}");
+    assert_eq!(says(&log, "stop was not sent."), 1, "{log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1096,8 +1096,9 @@ impl Calls for PanelCalls {
         })
     }
     fn ask(&self, entry: &str, params: &str, input: &mut Input) -> Result<State> {
-        self.plugin
-            .approve(entry, params, self.port, |action| input.confirm(action))
+        self.plugin.approve(entry, params, self.port, |action| {
+            input.confirm(action, crate::session::is_stop(entry))
+        })
     }
     fn run(&self, entry: String, params: String, approval: State) -> Call<String> {
         let plugin = self.plugin.clone();
