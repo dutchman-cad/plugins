@@ -304,7 +304,18 @@ for it, says so and starts nothing.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear
-answer, check the queue before you try again: adding again can queue the job twice. Recent prints shows the selected printer's
+answer, check the queue before you try again: adding again can queue the job twice.
+
+**Waiting jobs** lists prepared jobs for the selected printer that wait for a person, for
+example uploaded from a slicer's own Upload button: name, estimated time and until when the
+service keeps them, newest first and at most five. **Add to queue** adds one copy for that
+printer and starts nothing: starting it still needs Dispatch, with its review and typed
+confirmation. A job that is already queued has no button. If adding gets no clear answer, the
+panel says that it may have happened, repeats that beside the job, and never sends it again by
+itself. If the list gets no answer, the panel does not ask for it again for 5 minutes, so that
+Stop is not held up. A companion without `GET /api/v1/jobs` shows no such section.
+
+Recent prints shows the selected printer's
 newest five history records with job name, outcome, ended time and duration (including
 bed-clear audit records, whose duration is unknown).
 
