@@ -642,11 +642,15 @@ impl Plugin {
         store.epoch_deadline_async_yield_and_update(1);
         store
     }
-    fn record_version(&self) -> Result<()> {
+    /// The call has worked by now. A Stop that went out must not be reported as failed, or a
+    /// drawing dropped, because this note cannot be saved.
+    fn record_version(&self) {
         let folder = &self.version_dir;
-        std::fs::create_dir_all(folder)?;
-        std::fs::write(folder.join(&self.manifest.id), &self.manifest.version)?;
-        Ok(())
+        let noted = std::fs::create_dir_all(folder)
+            .and_then(|()| std::fs::write(folder.join(&self.manifest.id), &self.manifest.version));
+        if let Err(e) = noted {
+            eprintln!("Cannot note which plugin version ran: {e}. Check the disk's free space.");
+        }
     }
     pub async fn run(&self, entry: &str, params: &str, port: Option<u16>) -> Result<String> {
         policy::json(params)?;
@@ -764,7 +768,7 @@ impl Plugin {
             }
             .map_err(crate::bindings::plugin_error)?;
             policy::json(&result)?;
-            self.record_version()?;
+            self.record_version();
             Ok(result)
         })
         .await
@@ -817,7 +821,7 @@ impl Plugin {
                 .await?
                 .map_err(crate::bindings::plugin_error)?;
             ensure!(report.len() <= 65536, "limit: report exceeds 64 KiB");
-            self.record_version()?;
+            self.record_version();
             Ok((std::mem::take(&mut store.data_mut().output), report))
         })
         .await
@@ -1190,7 +1194,7 @@ impl Plugin {
         if let Some(seconds) = store.data_mut().refresh.take() {
             refresh.schedule(seconds, std::time::Instant::now());
         }
-        self.record_version()?;
+        self.record_version();
         self.draw_panel(&items, view);
         *previous = items;
         Ok(())
@@ -1601,6 +1605,9 @@ mod tests {
         )
         .unwrap();
         let mut plugin = Plugin::load(dir.path(), true, true).await.unwrap();
+        // A file stands where the folder should be: the note fails, the call's result stays.
+        plugin.version_dir = dir.path().join("plugin.json");
+        assert_eq!(plugin.run("ok", "{}", None).await.unwrap(), "1");
         plugin.version_dir = dir.path().join("versions");
         assert_eq!(plugin.run("ok", "{}", None).await.unwrap(), "1");
         for entry in ["trap", "loop", "grow", "malformed", "oversized"] {
