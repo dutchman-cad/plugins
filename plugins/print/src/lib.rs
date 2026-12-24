@@ -40,12 +40,31 @@ const NO_REPLY: &str =
     "The print service did not answer. Check that it is running. Printer status here may be old.";
 const NO_ACTION_REPLY: &str = "Check the printer before you do anything else: the print service did not answer, so this command may or may not have reached it. To stop a print now, use the printer's own controls.";
 const UNKNOWN_OUTCOME: &str = "Check the printer before you do anything else: this command may or may not have reached it. To stop a print now, use the printer's own controls.";
+const CHECK_FIRST: &str = "Check the printer before you do anything else";
+/// Most printers whose message is kept.
+const CHECK_NOTES: usize = 16;
+/// Keeps a "check the printer" message until the person acts on that printer or dismisses it;
+/// the next good status read must not take it away.
+fn keep_check_note(printer: &str, text: &str) -> Result<(), E> {
+    let mut notes = load("check_first").as_object().cloned().unwrap_or_default();
+    if notes.len() >= CHECK_NOTES && !notes.contains_key(printer) {
+        return Ok(());
+    }
+    notes.insert(printer.into(), json!(text));
+    save("check_first", &Value::Object(notes))
+}
+fn drop_check_note(printer: &Value) -> Result<(), E> {
+    let mut notes = load("check_first").as_object().cloned().unwrap_or_default();
+    match printer.as_str() {
+        Some(id) if notes.remove(id).is_some() => save("check_first", &Value::Object(notes)),
+        _ => Ok(()),
+    }
+}
 const NO_ADD_REPLY: &str = "The print service did not answer. The job may or may not be in the queue: read the queue before you add it again.";
 const NO_CHANGE_REPLY: &str = "The print service did not answer. The queue may or may not have changed: check the queue before you try again.";
 const CHECK_QUEUE: &str =
     "The queue may or may not have changed: check the queue before you try again.";
-const OLD_STATUS_START: &str =
-    "This status may be old. Refresh the panel before you start a print.";
+const OLD_STATUS_START: &str = "This status may be old. Refresh the panel, then press again.";
 const NOT_READ: &str =
     "Not read: the print service is slow or did not answer. It is read again at the next refresh.";
 /// The host's two transport failures: no reply came back.
@@ -116,10 +135,13 @@ const DRAW_SECONDS: u64 = 6;
 /// Whether drawing may still ask the service. Not while the status may be old: after one
 /// unanswered request the next would likely hang too, and Stop would never be drawn.
 fn may_draw() -> bool {
-    load("stale") != true
-        && load("started")
-            .as_u64()
-            .is_none_or(|t| now().saturating_sub(t) <= DRAW_SECONDS)
+    load("stale") != true && in_time()
+}
+/// Whether this call still has room for another request.
+fn in_time() -> bool {
+    load("started")
+        .as_u64()
+        .is_none_or(|t| now().saturating_sub(t) <= DRAW_SECONDS)
 }
 /// A read made only to draw the panel.
 fn draw_read(path: &str) -> Result<Value, E> {
@@ -269,16 +291,25 @@ fn now() -> u64 {
 }
 // One reviewed challenge per action, and for dispatch one per queue entry: a single one
 // would be overwritten by the next queued job. Entry ids hold characters that store keys
-// cannot, so the key is their hex form. An id too long for a key shares the plain key, where
-// challenge_matches still checks the entry.
+// cannot, so the key is their hex form, or a hash of an id too long for that. challenge_matches
+// still checks the entry itself.
 fn challenge_key(entry: &str, params: &Value) -> String {
     match params["queue"].as_str() {
         Some(id) if entry == "dispatch" && id.len() <= 50 => {
             let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
             format!("challenge_dispatch_{hex}")
         }
+        // "h" is no hex digit, so these never meet the keys above.
+        Some(id) if entry == "dispatch" => format!("challenge_dispatch_h{:032x}", fnv1a(id)),
         _ => format!("challenge_{entry}"),
     }
+}
+/// The 128-bit FNV-1a hash, the same in every version of this plugin.
+fn fnv1a(text: &str) -> u128 {
+    text.bytes()
+        .fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d, |hash, byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
+        })
 }
 fn queue_id(params: &Value) -> Result<&str, E> {
     params["queue"]
@@ -625,7 +656,13 @@ impl command::Guest for Print {
             }
         });
         if let Err(error) = &result {
-            save("error", &json!(message(error.clone())))?;
+            let text = message(error.clone());
+            if let Some(printer) = params["printer"].as_str()
+                && text.starts_with(CHECK_FIRST)
+            {
+                keep_check_note(printer, &text)?;
+            }
+            save("error", &json!(text))?;
         } else {
             save("error", &Value::Null)?;
         }
@@ -745,6 +782,11 @@ fn stop_button(items: &mut Vec<panel::Item>, p: &Value) {
         reviewed_button(items, "stop", &label, true);
     }
 }
+/// What sets a printer going, or says its bed is free, is not offered from a status that may
+/// be old. Stop, Cancel and Pause make a printer safer and stay.
+fn needs_current_status(entry: &str) -> bool {
+    matches!(entry, "print" | "dispatch" | "resume" | "clear")
+}
 fn reviewed_button_params(
     items: &mut Vec<panel::Item>,
     entry: &str,
@@ -753,8 +795,7 @@ fn reviewed_button_params(
     enabled: bool,
     params: &Value,
 ) {
-    // Nothing starts from a status that may be old.
-    let enabled = enabled && !(matches!(entry, "print" | "dispatch") && load("stale") == true);
+    let enabled = enabled && !(needs_current_status(entry) && load("stale") == true);
     if enabled {
         let mut challenge = load(&challenge_key(entry, params));
         if !challenge_matches(&challenge, params) {
@@ -1387,11 +1428,26 @@ impl panel::Guest for Print {
                 for (key, value) in &action.inputs {
                     match value {
                         panel::Value::Selected(n) if key == "printer" => {
-                            if let Some(p) = load("printers").get(*n as usize) {
-                                if p["id"] != load("printer") {
+                            // The index counts in the list as drawn, which a refresh may
+                            // have reordered since.
+                            let fleet = load("printers");
+                            let id = match load("drawn_ids").as_array() {
+                                Some(ids) => ids.get(*n as usize).cloned(),
+                                None => fleet.get(*n as usize).map(|p| p["id"].clone()),
+                            };
+                            if let Some(id) = id {
+                                if !fleet
+                                    .as_array()
+                                    .is_some_and(|a| a.iter().any(|p| p["id"] == id))
+                                {
+                                    return Err(invalid(
+                                        "This printer is no longer available. Choose another printer.",
+                                    ));
+                                }
+                                if id != load("printer") {
                                     save("moved", &Value::Null)?;
                                 }
-                                save("printer", &p["id"])?;
+                                save("printer", &id)?;
                             }
                         }
                         panel::Value::Text(s)
@@ -1403,7 +1459,9 @@ impl panel::Guest for Print {
                         _ => {}
                     }
                 }
-                if action.id == "history-totals" {
+                if let Some(id) = action.id.strip_prefix("dismiss:") {
+                    drop_check_note(&json!(id))
+                } else if action.id == "history-totals" {
                     load_totals();
                     Ok(())
                 } else if action.id == "farm-prev" || action.id == "farm-next" {
@@ -1450,6 +1508,7 @@ impl panel::Guest for Print {
                     } else if load("stale") == true {
                         Err(invalid(OLD_STATUS_START))
                     } else {
+                        drop_check_note(&params["printer"])?;
                         host::request_execute(
                             "dispatch",
                             &json!({
@@ -1469,6 +1528,11 @@ impl panel::Guest for Print {
                         .ok_or_else(|| {
                             invalid("This job is no longer in the queue. Refresh the panel.")
                         })?;
+                    if !in_time() {
+                        return Err(invalid(
+                            "The print service is slow, so the job was not moved. Press Move up again.",
+                        ));
+                    }
                     execute(
                         "queue-move",
                         &json!({"queue": id, "position": position.saturating_sub(1)}),
@@ -1497,10 +1561,12 @@ impl panel::Guest for Print {
                     let params = action_params(&action.id);
                     let challenge = load(&format!("challenge_{}", action.id));
                     if !challenge_matches(&challenge, &params) {
+                        drop_check_note(&selected)?;
                         review(&action.id, &params).map(|_| ())
-                    } else if action.id == "print" && load("stale") == true {
+                    } else if needs_current_status(&action.id) && load("stale") == true {
                         Err(invalid(OLD_STATUS_START))
                     } else {
+                        drop_check_note(&selected)?;
                         host::request_execute(
                             &action.id,
                             &json!({
@@ -1552,6 +1618,8 @@ impl panel::Guest for Print {
         let fleet = fleet.as_array().cloned().unwrap_or_default();
         let selected = load("printer");
         let _ = save("drawn", &selected);
+        let drawn: Vec<&Value> = fleet.iter().take(64).map(|p| &p["id"]).collect();
+        let _ = save("drawn_ids", &json!(drawn));
         let current = fleet.iter().find(|p| p["id"] == selected);
         let active = fleet.iter().filter(|p| busy(p)).max_by(|a, b| {
             (a["state"] == "printing")
@@ -1611,7 +1679,8 @@ impl panel::Guest for Print {
                 },
             )
         };
-        if load("error").is_string() {
+        let notes = load("check_first").as_object().cloned().unwrap_or_default();
+        if load("error").is_string() || !notes.is_empty() {
             state = panel::WidgetState::Error;
         }
         let mut items = vec![];
@@ -1622,7 +1691,23 @@ impl panel::Guest for Print {
             progress,
             state,
         }));
-        if let Some(error) = load("error").as_str() {
+        for (id, note) in &notes {
+            let Some(note) = note.as_str() else { continue };
+            let name = short(&printer_name(&fleet, id));
+            let note: String = note.chars().take(1100).collect();
+            items.push(text(format!("{name}: {note}")));
+            items.push(button(
+                &format!("dismiss:{id}"),
+                &format!("Dismiss the message for {name}"),
+                true,
+            ));
+        }
+        // The same message is not shown twice.
+        if let Some(error) = load("error").as_str()
+            && !notes
+                .values()
+                .any(|n| n.as_str().is_some_and(|n| error.contains(n)))
+        {
             items.push(text(error.chars().take(1024).collect()));
         }
         if current.is_some_and(|p| !p["last_save_failed_at"].is_null()) {
@@ -3142,6 +3227,25 @@ mod tests {
         let items = refresh();
         assert_eq!(enabled(&items, "print"), Some(true));
         assert_eq!(enabled(&items, "dispatch:entry/1"), Some(true));
+        for (state, id) in [("paused", "resume"), ("idle", "clear")] {
+            let printer = json!({"id": "shelf", "name": "Shelf", "state": state,
+                "needs_clearing": true});
+            save("printers", &json!([printer])).unwrap();
+            let params = action_params(id);
+            review(id, &params).unwrap();
+            let mut items = vec![];
+            reviewed_button(&mut items, id, id, true);
+            assert_eq!(enabled(&items, id), Some(true), "{id}");
+            save("stale", &json!(true)).unwrap();
+            let mut items = vec![];
+            reviewed_button(&mut items, id, id, true);
+            assert_eq!(enabled(&items, id), Some(false), "{id}");
+            save("drawn", &json!("shelf")).unwrap();
+            press(id);
+            assert_eq!(load("error"), OLD_STATUS_START, "{id}");
+            save("stale", &json!(false)).unwrap();
+        }
+        save("printers", &fleet()).unwrap();
         // The reviews are still saved, but an unanswered command made the status old.
         outcome_unknown();
         let items = Print::render();
@@ -3387,5 +3491,90 @@ mod tests {
         Print::handle(panel::Event::Refresh).unwrap();
         assert!(load("started").as_u64().unwrap() >= before);
         HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_long_entry_id_has_its_own_review_key() {
+        let key = |id: &str| challenge_key("dispatch", &json!({"queue": id}));
+        let (one, two) = ("q".repeat(200) + "1", "q".repeat(200) + "2");
+        assert_ne!(key(&one), key(&two));
+        assert_ne!(key(&one), "challenge_dispatch");
+        for id in [one, two, "q".repeat(50), "q".repeat(51)] {
+            assert!(key(&id).len() <= 128, "{id}");
+        }
+    }
+
+    fn pick(id: &str, index: u32) {
+        use panel::Guest;
+        Print::handle(panel::Event::Action(panel::Action {
+            id: id.into(),
+            inputs: vec![("printer".into(), panel::Value::Selected(index))],
+            camera: None,
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_chosen_printer_is_the_one_drawn_even_if_the_list_was_reordered() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        Print::render();
+        let reordered = json!([fleet()[1], fleet()[0]]);
+        save("printers", &reordered).unwrap();
+        // "farm-prev" changes nothing else, so the choice alone selects.
+        pick("farm-prev", 1);
+        assert_eq!(load("printer"), "shelf");
+        pick("farm-prev", 0);
+        assert_eq!(load("printer"), "bench");
+        // A drawn printer that has left the list is not swapped for another.
+        save("printers", &json!([fleet()[0]])).unwrap();
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        pick("stop", 1);
+        assert!(requests().is_empty());
+        assert!(load("error").as_str().unwrap().contains("no longer"));
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn move_up_after_a_slow_queue_read_changes_nothing() {
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        SLOW.with(|v| *v.borrow_mut() = true);
+        press("up:entry/2");
+        assert_eq!(requests(), ["local:dutchman-print/api/v1/queue"]);
+        assert!(load("error").as_str().unwrap().contains("was not moved"));
+        SLOW.with(|v| *v.borrow_mut() = false);
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn the_message_to_check_a_printer_stays_until_acted_on_or_dismissed() {
+        for release in ["dismiss:bench", "pause"] {
+            fresh_panel();
+            let params = json!({"printer": "bench", "confirmation": "token", "summary": "Pause"});
+            save(
+                "challenge_pause",
+                &json!({"id": "token", "summary": "Pause", "printer": "bench",
+                    "expires_at": now() + 600}),
+            )
+            .unwrap();
+            answer(500, &json!({"error": "Service failed."}));
+            PANEL_MOCK.with(|v| *v.borrow_mut() = false);
+            assert!(
+                <Print as command::Guest>::execute("pause".into(), params.to_string()).is_err()
+            );
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            let items = refresh();
+            assert!(load("error").is_null());
+            assert!(says(&items, "Bench: Check the printer"), "{release}");
+            assert_eq!(enabled(&items, "dismiss:bench"), Some(true));
+            // A press of "pause" may find a saved review and ask for the command.
+            EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+            press(release);
+            assert!(!says(&Print::render(), "Check the printer"), "{release}");
+            EXECUTED.with(|v| *v.borrow_mut() = None);
+            HUNG.with(|v| *v.borrow_mut() = None);
+        }
     }
 }
