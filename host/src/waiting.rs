@@ -254,7 +254,7 @@ mod tests {
     /// Typed just before the question to a Start appears, a Stop is not kept waiting by it.
     #[test]
     fn a_stop_typed_before_a_question_answers_no_and_goes_first() {
-        let lines = Lines::typed(vec![(Duration::from_millis(100), "stop\n".into())]);
+        let lines = terminal::Lines::typed(vec![(Duration::from_millis(100), "stop\n".into())]);
         let mut input = Input::typed(lines, Duration::ZERO, true);
         assert_eq!(input.next(Duration::from_millis(10)).unwrap(), None);
         std::thread::sleep(Duration::from_millis(400));
