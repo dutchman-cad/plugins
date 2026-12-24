@@ -307,7 +307,10 @@ impl<'a, C: Calls> Session<'a, C> {
         // under way threw that review away, so this press may only read it again. It is pressed
         // once more before a drawing, which a slow service could hold up.
         self.redraw = true;
-        if let Err(e) = self.handled(event).await {
+        if matches!(&event, Event::Action(action) if !action.inputs.is_empty()) {
+            // It may choose another printer, which has to be shown before the second press.
+            self.report_event(event).await;
+        } else if let Err(e) = self.handled(event).await {
             self.calls.warn(&format!("Panel call failed: {e:#}"));
         }
         if self.stop_waits() {
