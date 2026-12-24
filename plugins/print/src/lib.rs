@@ -66,8 +66,8 @@ const CHECK_QUEUE: &str =
     "The queue may or may not have changed: check the queue before you try again.";
 const OLD_STATUS_START: &str = "This status may be old. Refresh the panel, then press again.";
 const REVIEW_FIRST: &str =
-    "Nothing was dispatched yet. Read the review for this job below, then press Dispatch again.";
-const NOT_OFFERED: &str = "Nothing was dispatched: that job had no Dispatch on the panel. Read the panel, then press again.";
+    "Nothing was dispatched yet. Check the job below, then press Dispatch again.";
+const NOT_OFFERED: &str = "Nothing was dispatched: this job had no Dispatch button yet. Read the panel, then press Dispatch again.";
 const NOT_READ: &str =
     "Not read: the print service is slow or did not answer. It is read again at the next refresh.";
 /// The host's two transport failures: no reply came back.
