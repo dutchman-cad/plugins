@@ -130,7 +130,8 @@ or a release. Sibling revisions come from `ci.yml`. A manual run on a branch onl
 packages.
 
 Packaging runs `scripts/license-notices.py`, which needs Cargo and the sibling checkouts. It
-writes `THIRD-PARTY-NOTICES.txt` and `licenses/` into the package, and stops on a crate with no
+writes `THIRD-PARTY-NOTICES.txt` and `licenses/` into the package (the Rust standard library's
+notices are not in it yet and follow separately), and stops on a crate with no
 license expression or text, or a license it does not allow.
 
 ## Building and testing
@@ -275,14 +276,15 @@ printer selected instead, and a press made on the older drawing is not carried o
 Cancel withdraws a prepared job that has not started.
 
 One request can wait 20 seconds and one panel call 30. So after a request gets no answer,
-drawing asks the service nothing more until a status read succeeds, and a call that is
-already slow asks nothing more either: queue and history say they were not read, and a
-button without a review asks for one when you press it. Print and Dispatch are disabled
-while the status may be old.
+drawing asks the service nothing more until a status read succeeds. Drawing also starts no
+request once a call has run for 6 seconds; a press still asks what it needs. Queue and history
+then say they were not read, and a button without a review asks for one when you press it.
+Print, Dispatch, Resume and Bed is clear are disabled while the status may be old.
 
 A machine action answered by a server error or an unreadable reply, or not answered, may
 have reached the printer unless the service says nothing was sent: the panel says to check
-the printer first. It never sends the action again by itself.
+the printer first. It never sends the action again by itself. That message stays, also after a
+good status read, until you press a machine action for that printer or dismiss it.
 
 The panel opens with a Farm overview: a summary line (printer count, how many are
 printing, idle, need a bed check (every printer reporting `needs_clearing`, whatever its state), or are offline or in error, and the queue length) and one
@@ -303,7 +305,8 @@ assumed or did not check about a file, the panel shows the note before Print and
 If a queue request gets no answer, the panel leaves the queue alone until the next refresh. Proposals are advisory and start nothing. Dispatch
 appears only with a proposed printer and shows a fresh Start summary for personal
 approval, using the same physical confirmation flow as Print. Bed clearance needs its
-own separate approval. Each challenge is sent once; dispatch is never retried.
+own separate approval. Each challenge is sent once; dispatch is never retried. A press
+acts only on the summary the panel shows: a review it has not drawn yet is shown first.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear
