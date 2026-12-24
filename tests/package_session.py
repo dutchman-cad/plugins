@@ -106,6 +106,31 @@ def wait_state(port, wanted):
     raise AssertionError(f"Printer stayed {current}, expected {wanted}")
 
 
+def stop_companion(companion, port):
+    """Stops the host and the dutchman-print it started. Windows cannot delete the data folder
+    while dutchman-print still holds its lock file."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(companion.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    else:
+        import signal
+        try:
+            os.killpg(companion.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    companion.wait(timeout=20)
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            state(port)
+        except (OSError, ValueError):
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("dutchman-print was still running after it was stopped.")
+    time.sleep(0.5)
+
+
 def main():
     package = Path(sys.argv[1]).resolve()
     suffix = ".exe" if os.name == "nt" else ""
@@ -129,7 +154,8 @@ def main():
         panel = None
         companion = subprocess.Popen(
             [host, "companion", "--", "--config", str(config), "serve", "--listen",
-             f"127.0.0.1:{port}", "--data-dir", str(folder / "jobs")], env=env)
+             f"127.0.0.1:{port}", "--data-dir", str(folder / "jobs")], env=env,
+            start_new_session=os.name != "nt")
         try:
             deadline = time.time() + TIMEOUT
             while True:
@@ -171,9 +197,7 @@ def main():
         finally:
             if panel is not None:
                 panel.close()
-            companion.terminate()
-            companion.wait(timeout=20)
-            time.sleep(0.5)
+            stop_companion(companion, port)
 
 
 if __name__ == "__main__":

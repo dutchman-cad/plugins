@@ -642,11 +642,15 @@ impl Plugin {
         store.epoch_deadline_async_yield_and_update(1);
         store
     }
-    fn record_version(&self) -> Result<()> {
+    /// The call has worked by now. A Stop that went out must not be reported as failed, or a
+    /// drawing dropped, because this note cannot be saved.
+    fn record_version(&self) {
         let folder = &self.version_dir;
-        std::fs::create_dir_all(folder)?;
-        std::fs::write(folder.join(&self.manifest.id), &self.manifest.version)?;
-        Ok(())
+        let noted = std::fs::create_dir_all(folder)
+            .and_then(|()| std::fs::write(folder.join(&self.manifest.id), &self.manifest.version));
+        if let Err(e) = noted {
+            eprintln!("Cannot note which plugin version ran: {e}. Check the disk's free space.");
+        }
     }
     pub async fn run(&self, entry: &str, params: &str, port: Option<u16>) -> Result<String> {
         policy::json(params)?;
@@ -764,7 +768,7 @@ impl Plugin {
             }
             .map_err(crate::bindings::plugin_error)?;
             policy::json(&result)?;
-            self.record_version()?;
+            self.record_version();
             Ok(result)
         })
         .await
@@ -817,7 +821,7 @@ impl Plugin {
                 .await?
                 .map_err(crate::bindings::plugin_error)?;
             ensure!(report.len() <= 65536, "limit: report exceeds 64 KiB");
-            self.record_version()?;
+            self.record_version();
             Ok((std::mem::take(&mut store.data_mut().output), report))
         })
         .await
@@ -1109,67 +1113,124 @@ impl Plugin {
         refresh: &mut Refresh,
         view: (bool, bool),
     ) -> Result<()> {
+        let mut handled = self.panel_handle(&event, port, refresh).await?;
+        let queued = std::mem::take(&mut handled.store.data_mut().queued);
+        let mut handled = Some(handled);
+        let draw = async |executed: Option<panel_types::Executed>| {
+            let mut handled = match (executed, handled.take()) {
+                (Some(executed), _) => {
+                    let event = panel_types::Event::Executed(executed);
+                    let handled = self.panel_handle(&event, port, &mut *refresh).await?;
+                    // No recursive request chains are accepted from this notification.
+                    ensure!(
+                        handled.store.data().queued.is_empty(),
+                        "Executed notifications cannot queue more work in this text host"
+                    );
+                    handled
+                }
+                (None, Some(handled)) => handled,
+                (None, None) => return Ok(()),
+            };
+            self.panel_draw(&mut handled, &mut *previous, &mut *refresh, view)
+                .await
+        };
+        run_queued(queued, draw, async |entry, params| {
+            self.run(entry, params, port).await
+        })
+        .await
+    }
+    /// Gives an event to a fresh instance. What it queued is still in the store.
+    async fn panel_handle(
+        &self,
+        event: &panel_types::Event,
+        port: Option<u16>,
+        refresh: &mut Refresh,
+    ) -> Result<Handled> {
         let mut store = self.store(State::new(self.manifest.clone(), port)?);
         store.data_mut().panel_call = true;
         let l = self.linker()?;
-        let (items, queued) = tokio::time::timeout(Duration::from_secs(30), async {
+        let plugin = tokio::time::timeout(Duration::from_secs(30), async {
             let p = b::PanelPlugin::instantiate_async(&mut store, &self.component, &l).await?;
             p.solidcraft_plugin_panel()
-                .call_handle(&mut store, &event)
+                .call_handle(&mut store, event)
                 .await?
                 .map_err(crate::bindings::plugin_error)?;
-            // Render and markers each have their own per-call counters, sharing only this successful instance.
-            let queued = std::mem::take(&mut store.data_mut().queued);
-            store.data_mut().reset(false);
-            let mut items = p.solidcraft_plugin_panel().call_render(&mut store).await?;
-            store.data_mut().reset(false);
-            let markers = p.solidcraft_plugin_panel().call_markers(&mut store).await?;
-            panel_valid(&mut items, &markers)?;
-            Ok::<_, anyhow::Error>((items, queued))
+            Ok::<_, anyhow::Error>(p)
         })
         .await
         .context("limit: panel deadline")??;
         if let Some(seconds) = store.data_mut().refresh.take() {
             refresh.schedule(seconds, std::time::Instant::now());
         }
-        self.record_version()?;
+        Ok(Handled { store, plugin })
+    }
+    /// Draws the panel in the instance that handled the event, with a time limit of its own.
+    async fn panel_draw(
+        &self,
+        handled: &mut Handled,
+        previous: &mut Vec<panel_types::Item>,
+        refresh: &mut Refresh,
+        view: (bool, bool),
+    ) -> Result<()> {
+        let Handled { store, plugin } = handled;
+        store.data_mut().deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let items = tokio::time::timeout(Duration::from_secs(30), async {
+            // Render and markers each have their own per-call counters.
+            store.data_mut().reset(false);
+            let mut items = plugin
+                .solidcraft_plugin_panel()
+                .call_render(&mut *store)
+                .await?;
+            store.data_mut().reset(false);
+            let markers = plugin
+                .solidcraft_plugin_panel()
+                .call_markers(&mut *store)
+                .await?;
+            panel_valid(&mut items, &markers)?;
+            Ok::<_, anyhow::Error>(items)
+        })
+        .await
+        .context("limit: panel drawing deadline")??;
+        if let Some(seconds) = store.data_mut().refresh.take() {
+            refresh.schedule(seconds, std::time::Instant::now());
+        }
+        self.record_version();
         self.draw_panel(&items, view);
         *previous = items;
-        for (entry, params) in queued {
-            let result = self.run(&entry, &params, port).await;
-            let outcome = result.map_err(|e| format!("{e:#}"));
-            // Deliver executed once. No recursive request chains are accepted from this notification.
-            let mut store = self.store(State::new(self.manifest.clone(), port)?);
-            store.data_mut().panel_call = true;
-            let l = self.linker()?;
-            tokio::time::timeout(Duration::from_secs(30), async {
-                let p = b::PanelPlugin::instantiate_async(&mut store, &self.component, &l).await?;
-                let event = panel_types::Event::Executed(panel_types::Executed { entry, outcome });
-                p.solidcraft_plugin_panel()
-                    .call_handle(&mut store, &event)
-                    .await?
-                    .map_err(crate::bindings::plugin_error)?;
-                ensure!(
-                    store.data().queued.is_empty(),
-                    "Executed notifications cannot queue more work in this text host"
-                );
-                store.data_mut().reset(false);
-                let mut items = p.solidcraft_plugin_panel().call_render(&mut store).await?;
-                let markers = p.solidcraft_plugin_panel().call_markers(&mut store).await?;
-                panel_valid(&mut items, &markers)?;
-                self.draw_panel(&items, view);
-                *previous = items;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .context("limit: executed deadline")??;
-            if let Some(seconds) = store.data_mut().refresh.take() {
-                refresh.schedule(seconds, std::time::Instant::now());
-            }
-            self.record_version()?;
-        }
         Ok(())
     }
+}
+
+/// A panel instance after its handler returned.
+struct Handled {
+    store: Store<State>,
+    plugin: b::PanelPlugin,
+}
+
+/// Runs what a handler queued, each once, and draws the panel before and after. The work may be a
+/// Stop, so a drawing that fails or hangs never drops it, and holds it back for two seconds at most.
+async fn run_queued(
+    queued: Vec<(String, String)>,
+    mut draw: impl AsyncFnMut(Option<panel_types::Executed>) -> Result<()>,
+    mut run: impl AsyncFnMut(&str, &str) -> Result<String>,
+) -> Result<()> {
+    if queued.is_empty() {
+        return draw(None).await;
+    }
+    // Another drawing follows each entry, so a problem with this one needs no message.
+    let _ = tokio::time::timeout(Duration::from_secs(2), draw(None)).await;
+    let mut failed = None;
+    for (entry, params) in queued {
+        let outcome = run(&entry, &params).await.map_err(|e| format!("{e:#}"));
+        let done = match &outcome {
+            Ok(_) => format!("{entry} was done"),
+            Err(message) => format!("{entry} failed ({message})"),
+        };
+        if let Err(e) = draw(Some(panel_types::Executed { entry, outcome })).await {
+            failed.get_or_insert(e.context(format!("{done}, but the panel could not show it")));
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 impl Drop for State {
@@ -1469,6 +1530,61 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn queued_work_runs_once_whatever_the_drawing_does() {
+        // How the drawing before the work ends, and the one after it.
+        for (before, after) in [
+            ("ok", "ok"),
+            ("fails", "ok"),
+            ("hangs", "ok"),
+            ("fails", "fails"),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let started = tokio::time::Instant::now();
+            let draw = async |executed: Option<panel_types::Executed>| {
+                let how = match executed {
+                    None => before,
+                    Some(executed) => {
+                        assert_eq!(executed.outcome, Ok("sent".to_string()));
+                        events.borrow_mut().push(format!("told {}", executed.entry));
+                        after
+                    }
+                };
+                match how {
+                    "hangs" => std::future::pending().await,
+                    "fails" => anyhow::bail!("no picture"),
+                    _ => Ok(()),
+                }
+            };
+            let queued = ["stop", "pause"].map(|entry| (entry.to_string(), "{}".to_string()));
+            let result = run_queued(queued.to_vec(), draw, async |entry, _| {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                events.borrow_mut().push(format!("run {entry}"));
+                Ok("sent".to_string())
+            })
+            .await;
+            assert_eq!(
+                *events.borrow(),
+                ["run stop", "told stop", "run pause", "told pause"],
+                "{before} {after}"
+            );
+            match result {
+                Ok(()) => assert_eq!(after, "ok"),
+                Err(e) => assert_eq!(
+                    format!("{e:#}"),
+                    "stop was done, but the panel could not show it: no picture"
+                ),
+            }
+        }
+        // Without queued work, a drawing that fails is reported.
+        let result = run_queued(
+            vec![],
+            async |_| anyhow::bail!("no picture"),
+            async |_, _| unreachable!(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "no picture");
+    }
+    #[tokio::test]
     async fn trap_timeout_and_memory_breach_get_fresh_instances() {
         let dir = tempfile::tempdir().unwrap();
         let mut m: serde_json::Value =
@@ -1489,6 +1605,9 @@ mod tests {
         )
         .unwrap();
         let mut plugin = Plugin::load(dir.path(), true, true).await.unwrap();
+        // A file stands where the folder should be: the note fails, the call's result stays.
+        plugin.version_dir = dir.path().join("plugin.json");
+        assert_eq!(plugin.run("ok", "{}", None).await.unwrap(), "1");
         plugin.version_dir = dir.path().join("versions");
         assert_eq!(plugin.run("ok", "{}", None).await.unwrap(), "1");
         for entry in ["trap", "loop", "grow", "malformed", "oversized"] {
