@@ -1056,13 +1056,28 @@ fn plural(n: u64, noun: &str) -> String {
 fn idle_summary(printers: usize) -> String {
     format!("{} idle", plural(printers as u64, "printer"))
 }
-/// Counts only printers that report idle, so an offline one is not called idle.
-fn widget_summary(fleet: &[Value]) -> String {
-    let idle = fleet.iter().filter(|p| p["state"] == "idle").count();
-    if idle == fleet.len() {
-        idle_summary(idle)
+/// Counts as the farm summary does: an offline printer is not idle, nor is one whose bed needs a
+/// check first. Two short lines at most: the host refuses a longer status, and the panel with it.
+fn widget_summary(fleet: &[Value]) -> Vec<String> {
+    let FarmCounts {
+        total,
+        idle,
+        bed_check,
+        ..
+    } = farm_counts(fleet);
+    let printers = plural(total as u64, "printer");
+    let need = if bed_check == 1 { "needs" } else { "need" };
+    if idle == total {
+        vec![idle_summary(idle)]
+    } else if bed_check == 0 {
+        vec![format!("{idle} of {printers} idle")]
+    } else if bed_check == total {
+        vec![format!("{printers} {need} a bed check")]
     } else {
-        format!("{idle} of {} idle", plural(fleet.len() as u64, "printer"))
+        vec![
+            format!("{idle} of {printers} idle"),
+            format!("{bed_check} {need} a bed check"),
+        ]
     }
 }
 /// Readable text for a slicing estimate; absent fields are omitted.
@@ -1555,6 +1570,8 @@ fn render_farm(
         let page = load("queue_page").as_u64().unwrap_or(0) as usize;
         let page = page.min(entries.len().saturating_sub(1) / 20);
         save("queue_page", &json!(page))?;
+        // Copies wait for the same reason: it is said once, under the first of them.
+        let mut above = vec![];
         for (position, entry) in entries.iter().enumerate().skip(page * 20).take(20) {
             let id = entry["id"].as_str().ok_or_else(|| {
                 invalid("Print service sent an unreadable queued job. Refresh the panel.")
@@ -1564,12 +1581,16 @@ fn render_farm(
                 .find(|p| p["id"] == id)
                 .unwrap_or(&Value::Null);
             items.push(text(queue_line(position, entry, proposal, fleet)));
-            for reason in [entry["reason"].as_str(), proposal["reason"].as_str()]
+            let mut reasons: Vec<String> = [entry["reason"].as_str(), proposal["reason"].as_str()]
                 .into_iter()
                 .flatten()
-            {
-                items.push(text(service_text(reason)));
+                .map(service_text)
+                .collect();
+            reasons.dedup();
+            if reasons != above {
+                items.extend(reasons.iter().cloned().map(text));
             }
+            above = reasons;
             // A reason alone is not a reservation: a Start that was not sent leaves one.
             if entry["attempted"] == true {
                 items.push(text("This queued job still reserves its printer after a start attempt. Check the job and printer before removing it.".into()));
@@ -1966,7 +1987,7 @@ impl panel::Guest for Print {
             )
         } else {
             (
-                vec![widget_summary(&fleet)],
+                widget_summary(&fleet),
                 None,
                 if fleet
                     .iter()
@@ -3132,13 +3153,29 @@ mod tests {
         let idle = json!({"state": "idle"});
         assert_eq!(
             widget_summary(std::slice::from_ref(&offline)),
-            "0 of 1 printer idle"
+            ["0 of 1 printer idle"]
         );
         assert_eq!(
             widget_summary(&[idle.clone(), offline]),
-            "1 of 2 printers idle"
+            ["1 of 2 printers idle"]
         );
-        assert_eq!(widget_summary(&[idle]), "1 printer idle");
+        assert_eq!(
+            widget_summary(std::slice::from_ref(&idle)),
+            ["1 printer idle"]
+        );
+        let check = json!({"state": "idle", "needs_clearing": true});
+        assert_eq!(
+            widget_summary(std::slice::from_ref(&check)),
+            ["1 printer needs a bed check"]
+        );
+        assert_eq!(
+            widget_summary(&[check.clone(), check.clone()]),
+            ["2 printers need a bed check"]
+        );
+        assert_eq!(
+            widget_summary(&[idle, check]),
+            ["1 of 2 printers idle", "1 needs a bed check"]
+        );
     }
     #[test]
     fn start_failures_keep_stop_reachable() {

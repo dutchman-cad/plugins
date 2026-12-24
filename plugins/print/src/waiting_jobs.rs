@@ -4,7 +4,7 @@
 use super::{
     CHECK_QUEUE, E, NO_ADD_REPLY, NO_REPLY, NOT_READ, QUEUE_SILENT, button, checked, encode,
     estimate_text, execute, invalid, load, may_draw, message, no_reply, note_silence, now, panel,
-    queue_view, request, rfc3339, save, text, time_text, unanswered,
+    queue_view, request, save, text, unanswered,
 };
 use serde_json::{Value, json};
 
@@ -159,9 +159,43 @@ fn job_line(id: &str, job: &Value) -> String {
         ));
     }
     if let Some(until) = job["expires_at"].as_u64().filter(|t| *t <= LAST_TIME) {
-        line.push_str(&format!(" — waits until {}", time_text(&rfc3339(until))));
+        let left = time_left(until.saturating_sub(now()));
+        line.push_str(&format!(" — removed in {left} if not queued"));
     }
     line
+}
+/// A plugin cannot read the computer's time zone, so the panel tells the time left and not the
+/// time of day. It is drawn again at least every 30 seconds.
+fn time_left(seconds: u64) -> String {
+    match (seconds / 86400, seconds / 3600, seconds % 3600 / 60) {
+        (0, 0, 0) => "less than a minute".into(),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (1, ..) => "1 day".into(),
+        (days, ..) => format!("{days} days"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_left;
+    #[test]
+    fn time_left_is_short_and_never_rounded_up() {
+        for (seconds, said) in [
+            (0, "less than a minute"),
+            (59, "less than a minute"),
+            (60, "1 min"),
+            (3599, "59 min"),
+            (3600, "1 h"),
+            (3719, "1 h 1 min"),
+            (86399, "23 h 59 min"),
+            (172_799, "1 day"),
+            (172_800, "2 days"),
+        ] {
+            assert_eq!(time_left(seconds), said, "{seconds}");
+        }
+    }
 }
 
 fn mark(printer: &str, id: &str) -> Value {

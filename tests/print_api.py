@@ -972,7 +972,8 @@ class PrintSmoke(unittest.TestCase):
             self.assertGreaterEqual([r for r in self.requests if r[1] == "GET" and r[2] == "/api/v1/printers"][1][0] - started, 30)
             stdout, stderr = process.communicate("quit\n", timeout=15)
             self.assertEqual(process.returncode, 0, stderr)
-            self.assertIn("1 printer idle", stdout)
+            self.assertIn("1 printer needs a bed check", stdout)
+            self.assertNotIn("1 printer idle", stdout)
             self.assertIn("Bed is clear", stdout)
             self.assertIn("Attention", stdout)
         finally:
@@ -1011,6 +1012,18 @@ class PrintSmoke(unittest.TestCase):
         self.assertNotIn("Mini — idle — needs bed check — proposed", section)
         self.assertEqual(self.panel_select_ids(section), ["bench", "ender", "mini", "gone", "bad"])
         self.assertEqual(self.machine_requests(self.requests[count:]), [])
+
+    def test_a_reason_shared_by_queued_copies_is_said_once(self):
+        def entry(n, reason):
+            return {"id": f"copy-{n}", "job": f"job-{n}", "job_name": f"Clip {n}", "target": "bench",
+                    "attempted": False, "reason": reason}
+        self.queue = [entry(1, "Clear the bed."), entry(2, "Clear the bed."), entry(3, "Wait for PLA."),
+                      entry(4, "Clear the bed."), entry(5, None)]
+        out = self.run_host("panel", "print", input="quit\n").stdout
+        section = out[out.index("== Farm queue =="):out.index("== Recent prints ==")]
+        self.assertEqual([line for line in section.splitlines() if line in ("Clear the bed.", "Wait for PLA.")],
+                         ["Clear the bed.", "Wait for PLA.", "Clear the bed."])
+        self.assertEqual(section.count("Remove from queue"), 5)
 
     def machine_requests(self, requests):
         """Requests other than reads and challenge issuance, which acts on no printer."""
@@ -1090,13 +1103,13 @@ class PrintSmoke(unittest.TestCase):
 
     def waiting_job(self, n):
         return {"id": f"up/{n}", "printer": "bench", "name": f"Upload {n}", "state": "ready",
-                "estimate": {"seconds": 3720}, "added_at": 1798000000 + n, "expires_at": 1798064396}
+                "estimate": {"seconds": 3720}, "added_at": 1798000000 + n, "expires_at": int(time.time()) + 9030}
 
     def test_waiting_jobs_are_listed_and_added_to_the_queue_without_a_start(self):
         self.waiting = [self.waiting_job(n) for n in range(7, 0, -1)]
         run = self.run_host("panel", "print", input='{"id":"queue-add:up/6"}\nquit\n')
         first, second = run.stdout.split("Farm overview")[1:3]
-        self.assertIn("Upload 7 — estimated 1 h 2 min — waits until 2026-12-23", first)
+        self.assertIn("Upload 7 — estimated 1 h 2 min — removed in 2 h 30 min if not queued", first)
         self.assertLess(first.index("Upload 7"), first.index("Upload 6"))
         self.assertIn("2 more not shown", first)
         self.assertNotIn("Upload 2", first)

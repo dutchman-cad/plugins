@@ -253,8 +253,9 @@ state and whether an estimate is present. It only reads: there is no confirmatio
 or machine action. It needs a companion that has this route.
 Printer rows show state, and progress and time remaining when the companion reports them.
 The slicing estimate reads as time, filament and layers, queue rows name printers rather
-than showing ids, and times in Recent prints are shown to the second in UTC. The toolbar widget uses the
-panel's status item. It refreshes every 5 seconds while a printer has a live job and
+than showing ids, and times in Recent prints are shown to the second in UTC. Queued jobs that
+wait for the same reason show it once, under the first of them. A waiting job says how long it stays:
+"removed in 58 min if not queued". The toolbar widget uses the panel's status item. It refreshes every 5 seconds while a printer has a live job and
 every 30 seconds otherwise.
 A printer in `attention` (waiting for a person) or `busy` (a non-print operation is
 running) shows the companion's reason under its row. Attention also marks the widget.
