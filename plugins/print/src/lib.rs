@@ -417,8 +417,11 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     }
     // Any attempt can change the printer, so every cached review is stale once this one is
     // used. Without this, a Stop reviewed before a Pause went through is refused once.
-    forget_reviews()?;
-    save("review_pending", &Value::Null)?;
+    let noted = forget_reviews().and_then(|()| save("review_pending", &Value::Null));
+    // A full disk must not hold a Stop back. The service refuses a review that was used before.
+    if !must_go_out(entry) {
+        noted?;
+    }
     let (status, value) =
         request(path, true, false, Some(&json!({"confirmation":id}))).map_err(|e| {
             outcome_unknown();
@@ -429,9 +432,10 @@ fn machine(path: &str, entry: &str, params: &Value) -> Result<Value, E> {
     if status >= 500 && !not_sent && !value["error"].as_str().is_some_and(says_not_sent) {
         outcome_unknown();
     }
-    if not_sent || status == 409 || (status >= 400 && matches!(entry, "stop" | "cancel")) {
-        // Reconcile through a read only. A new press and approval are required.
-        save("review_pending", &json!({"entry": entry, "params": params}))?;
+    if not_sent || status == 409 || (status >= 400 && must_go_out(entry)) {
+        // Reconcile through a read only. A new press and approval are required. What the service
+        // answered is worth more than a problem with saving this.
+        let _ = save("review_pending", &json!({"entry": entry, "params": params}));
     }
     if service_restarted(status, &value) {
         // No command was dispatched. Every cached review, Stop's included, was already
@@ -618,7 +622,8 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
                 entry,
                 params,
             )?;
-            save("job", &result)?;
+            // The command went out. A problem with saving must not read as if it had failed.
+            let _ = save("job", &result);
             Ok(result)
         }
         "check" => {
@@ -879,6 +884,10 @@ fn stop_button(items: &mut Vec<panel::Item>, p: &Value) {
     } else {
         reviewed_button(items, "stop", &label, true);
     }
+}
+/// Stop and Cancel go out even if nothing can be saved, for example on a full disk.
+fn must_go_out(entry: &str) -> bool {
+    matches!(entry, "stop" | "cancel")
 }
 /// What sets a printer going, or says its bed is free, is not offered from a status that may
 /// be old. Stop, Cancel and Pause make a printer safer and stay.
@@ -1526,6 +1535,7 @@ impl panel::Guest for Print {
             // Totals from an earlier visit would be out of date.
             let _ = save("totals", &Value::Null);
         }
+        let urgent = matches!(&event, panel::Event::Action(a) if must_go_out(&a.id));
         let totals_only = matches!(&event, panel::Event::Action(a) if a.id == "history-totals");
         let result = match event {
             panel::Event::Opened | panel::Event::Refresh => printers().map(|_| ()),
@@ -1709,7 +1719,10 @@ impl panel::Guest for Print {
                     } else if needs_current_status(&action.id) && load("stale") == true {
                         Err(invalid(OLD_STATUS_START))
                     } else {
-                        drop_check_note(&selected)?;
+                        let noted = drop_check_note(&selected);
+                        if !must_go_out(&action.id) {
+                            noted?;
+                        }
                         host::request_execute(
                             &action.id,
                             &json!({
@@ -1746,15 +1759,20 @@ impl panel::Guest for Print {
         if totals_only && result.is_ok() {
             return Ok(());
         }
-        save(
+        let accepted = result.is_ok();
+        let noted = save(
             "error",
             &result
                 .err()
                 .map(message)
                 .map(Value::String)
                 .unwrap_or(Value::Null),
-        )?;
-        Ok(())
+        );
+        // The host drops what a failed handler asked for.
+        if urgent && accepted {
+            return Ok(());
+        }
+        noted
     }
     fn render() -> Vec<panel::Item> {
         let fleet = load("printers");
@@ -2041,6 +2059,8 @@ mod tests {
         static QUEUED: RefCell<Option<String>> = const { RefCell::new(None) };
         // While set, a request for this path uses up the call's drawing time.
         static SLOW_AT: RefCell<Option<String>> = const { RefCell::new(None) };
+        // While true, nothing can be saved.
+        static DISK_FULL: RefCell<bool> = const { RefCell::new(false) };
         static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
         static REQUESTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
@@ -2066,10 +2086,18 @@ mod tests {
             Ok(VALUES.with(|v| v.borrow().get(key).cloned()))
         }
         pub fn set(key: &str, value: &[u8]) -> Result<(), E> {
+            full()?;
             VALUES.with(|v| v.borrow_mut().insert(key.into(), value.into()));
             Ok(())
         }
+        fn full() -> Result<(), E> {
+            if DISK_FULL.with(|v| *v.borrow()) {
+                return Err(E::Failed("No space left on device".into()));
+            }
+            Ok(())
+        }
         pub fn remove(key: &str) -> Result<(), E> {
+            full()?;
             VALUES.with(|v| v.borrow_mut().remove(key));
             Ok(())
         }
@@ -4154,5 +4182,40 @@ mod tests {
         .unwrap();
         assert_eq!(load("print_profile"), json!(long));
         HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn stop_and_cancel_go_out_when_nothing_can_be_saved() {
+        use panel::Guest;
+        for entry in ["stop", "cancel", "pause"] {
+            fresh_panel();
+            HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+            EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+            Print::render();
+            let params = action_params(entry);
+            let challenge = review(entry, &params).unwrap();
+            keep_check_note("bench", "Check the printer.").unwrap();
+            DISK_FULL.with(|v| *v.borrow_mut() = true);
+            let handled = Print::handle(panel::Event::Action(panel::Action {
+                id: entry.into(),
+                inputs: vec![],
+                camera: None,
+            }));
+            HUNG.with(|v| *v.borrow_mut() = None);
+            REQUESTS.with(|v| v.borrow_mut().clear());
+            REPLIES.with(|v| v.borrow_mut().push_back(reply(200, b"{}")));
+            let mut asked = params.clone();
+            asked["confirmation"] = challenge["id"].clone();
+            asked["summary"] = challenge["summary"].clone();
+            let sent = machine("/unused", entry, &asked);
+            DISK_FULL.with(|v| *v.borrow_mut() = false);
+            let goes_out = entry != "pause";
+            assert_eq!(handled.is_ok(), goes_out, "{entry}");
+            assert_eq!(executed().len(), usize::from(goes_out), "{entry}");
+            assert_eq!(sent.is_ok(), goes_out, "{entry}");
+            assert_eq!(requests().len(), usize::from(goes_out), "{entry}");
+            REPLIES.with(|v| v.borrow_mut().clear());
+            EXECUTED.with(|v| *v.borrow_mut() = None);
+        }
     }
 }

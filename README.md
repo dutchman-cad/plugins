@@ -358,6 +358,9 @@ The panel fetches these challenges during rendering and shows each summary befor
 the button is pressed. Bed is clear has its own challenge and approval; Print
 gets a separate challenge afterward. Expired challenges refresh on rendering;
 the plugin requests wall-clock permission to check `expires_at`.
+Presses are checked against the last drawing that reached the screen. If you choose another
+printer in the list while the panel cannot be drawn, Stop asks for a review each time and does
+not act: choose the printer that is shown, or use the printer's own controls.
 Physical actions display the plugin, machine, action and frozen parameters and
 require typing `y` in the terminal. Piped or headless calls are refused even with
 `--yes`. Only tests use `--confirm-physical`, with `DUTCHMAN_PLUGINS_TEST=1` and
