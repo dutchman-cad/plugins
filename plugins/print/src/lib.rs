@@ -3990,6 +3990,7 @@ mod tests {
 
     #[test]
     fn the_message_to_check_a_printer_stays_until_acted_on_or_dismissed() {
+        use panel::Guest;
         for release in ["dismiss:bench", "pause"] {
             fresh_panel();
             let params = json!({"printer": "bench", "confirmation": "token", "summary": "Pause"});
