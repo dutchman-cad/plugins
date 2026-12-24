@@ -749,6 +749,29 @@ class PrintSmoke(unittest.TestCase):
         self.refuse_pause = True
         self.stop_while_hung(lambda method, path, body: b'"pause"' in body)
 
+    def test_stop_after_a_dropped_drawing_does_not_move_to_another_printer(self):
+        self.state = "printing"
+        self.needs_clearing = False
+        self.extra_printers = [{"id": "shelf", "name": "Shelf", "state": "printing"}]
+        send, finish = self.open_panel()
+        shown = self.event("GET", "/api/v1/history?printer=shelf&limit=5")
+        send('{"id":"select:shelf"}')
+        self.assertTrue(shown.wait(30), "Shelf was not selected")
+        time.sleep(1)
+        # Shelf leaves the list, and the drawing that would say so never finishes: it has
+        # already asked for a Stop review of the other printer when its last read hangs.
+        self.hang = lambda method, path, body: path.startswith("/api/v1/history?printer=bench")
+        self.extra_printers = []
+        self.assertTrue(self.hung.wait(60), "No refresh reached the slow request")
+        stopped = self.event("POST", "/api/v1/printers/bench/stop")
+        send("stop")
+        self.assertFalse(stopped.wait(8), "Stop went to a printer the panel did not show")
+        self.hang = None
+        self.release.set()
+        output, errors = finish()
+        self.assertEqual(self.sent("/api/v1/printers/bench/stop"), [])
+        self.assertIn("selected printer changed", output + errors)
+
     def test_a_pending_start_is_not_cut_off_by_stop(self):
         self.needs_clearing = False
         send, finish = self.open_panel()
