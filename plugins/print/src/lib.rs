@@ -801,6 +801,8 @@ fn reviewed_button_params(
         if !challenge_matches(&challenge, params) {
             if !may_draw() {
                 // A press asks for the review; nothing is done until it is confirmed.
+                // A review for another printer must go: a dispatch press would act on it.
+                let _ = store::remove(&challenge_key(entry, params));
                 if entry != "stop" {
                     items.push(text(format!(
                         "Press {label} to ask the print service for a review."
@@ -3576,5 +3578,40 @@ mod tests {
             EXECUTED.with(|v| *v.borrow_mut() = None);
             HUNG.with(|v| *v.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn a_review_for_another_printer_is_dropped_when_there_is_no_time_for_a_new_one() {
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+        let params = json!({"queue": "entry/1", "printer": "bench"});
+        review("dispatch", &params).unwrap();
+        let key = challenge_key("dispatch", &params);
+        let job = load(&key)["job"].clone();
+        save("started", &json!(now() - DRAW_SECONDS - 1)).unwrap();
+        let draw = |printer: &str| {
+            let mut items = vec![];
+            let shown = json!({"queue": "entry/1", "printer": printer, "job": job});
+            reviewed_button_params(
+                &mut items,
+                "dispatch",
+                "dispatch:entry/1",
+                "Dispatch",
+                true,
+                &shown,
+            );
+            items
+        };
+        // A review for the printer shown stays.
+        draw("bench");
+        assert!(!load(&key).is_null());
+        // The proposal has moved on: the press must not reach the printer reviewed before.
+        let items = draw("shelf");
+        assert_eq!(enabled(&items, "dispatch:entry/1"), Some(true));
+        press("dispatch:entry/1");
+        EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&[][..])));
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+        HUNG.with(|v| *v.borrow_mut() = None);
     }
 }
