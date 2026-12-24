@@ -292,7 +292,9 @@ printer. Rows show FIFO position, job name, target, proposed printer and refusal
 with Remove and Move up controls. Proposals are advisory and start nothing. Dispatch
 appears only with a proposed printer and shows a fresh Start summary for personal
 approval, using the same physical confirmation flow as Print. Bed clearance needs its
-own separate approval. Each challenge is sent once; dispatch is never retried.
+own separate approval. Each challenge is sent once; dispatch is never retried. A press
+acts only on the summary the panel shows: for a review it has not drawn yet, the press asks
+for it, says so and starts nothing.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear
@@ -356,6 +358,9 @@ The panel fetches these challenges during rendering and shows each summary befor
 the button is pressed. Bed is clear has its own challenge and approval; Print
 gets a separate challenge afterward. Expired challenges refresh on rendering;
 the plugin requests wall-clock permission to check `expires_at`.
+Presses are checked against the last drawing that reached the screen. If you choose another
+printer in the list while the panel cannot be drawn, Stop asks for a review each time and does
+not act: choose the printer that is shown, or use the printer's own controls.
 Physical actions display the plugin, machine, action and frozen parameters and
 require typing `y` in the terminal. Piped or headless calls are refused even with
 `--yes`. Only tests use `--confirm-physical`, with `DUTCHMAN_PLUGINS_TEST=1` and
