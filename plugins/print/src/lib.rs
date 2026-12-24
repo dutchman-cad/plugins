@@ -1572,14 +1572,13 @@ impl panel::Guest for Print {
                         }
                         panel::Value::Text(s)
                             if ["printer_profile", "print_profile", "filament_profile"]
-                                .contains(&key.as_str()) =>
+                                .contains(&key.as_str())
+                                // Every press sends every field. One shown shortened keeps its value.
+                                && *s != profile_shown(key) =>
                         {
-                            // Every press sends every field. One shown shortened keeps its value.
-                            if *s != profile_shown(key) {
-                                let saved = save(key, &json!(s));
-                                if !must_go_out(&action.id) {
-                                    saved?;
-                                }
+                            let saved = save(key, &json!(s));
+                            if !must_go_out(&action.id) {
+                                saved?;
                             }
                         }
                         _ => {}
@@ -4123,8 +4122,9 @@ mod tests {
         both[1]["state"] = json!("printing");
         save("printers", &both).unwrap();
         Print::render();
-        // The other printer's drawing asks for its Stop review, then stops part way.
+        // The other printer's drawing asked for its Stop review, then never reached the screen.
         press("select:shelf");
+        review("stop", &action_params("stop")).unwrap();
         HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue".into()));
         assert!(std::panic::catch_unwind(Print::render).is_err());
         assert_eq!(load("challenge_stop")["printer"], "shelf");
