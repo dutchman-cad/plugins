@@ -4540,7 +4540,7 @@ mod tests {
         // The other printer's drawing asked for its Stop review, then never reached the screen.
         press("select:shelf");
         review("stop", &action_params("stop")).unwrap();
-        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue".into()));
+        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue?details=true".into()));
         assert!(std::panic::catch_unwind(Print::render).is_err());
         assert_eq!(load("challenge_stop")["printer"], "shelf");
         press("stop");
