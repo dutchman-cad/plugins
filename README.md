@@ -298,7 +298,8 @@ assumed or did not check about a file, the panel shows the note before Print and
 If a queue request gets no answer, the panel leaves the queue alone until the next refresh. Proposals are advisory and start nothing. Dispatch
 appears only with a proposed printer and shows a fresh Start summary for personal
 approval, using the same physical confirmation flow as Print. Bed clearance needs its
-own separate approval. Each challenge is sent once; dispatch is never retried.
+own separate approval. Each challenge is sent once; dispatch is never retried. A press
+acts only on the summary the panel shows: a review it has not drawn yet is shown first.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear

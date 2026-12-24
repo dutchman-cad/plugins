@@ -1634,6 +1634,9 @@ impl panel::Guest for Print {
                         Ok(())
                     } else if load("stale") == true {
                         Err(invalid(OLD_STATUS_START))
+                    } else if load("drawn_dispatch")[id] != challenge["id"] {
+                        // Not the review on screen: the next drawing shows it first.
+                        Ok(())
                     } else {
                         drop_check_note(&params["printer"])?;
                         host::request_execute(
@@ -1953,6 +1956,19 @@ impl panel::Guest for Print {
             }
         }
         render_farm(&mut items, &job, &selected, &fleet);
+        // A dispatch press acts only on the review this drawing shows.
+        let shown: serde_json::Map<String, Value> = items
+            .iter()
+            .filter_map(|item| match item {
+                panel::Item::Button(b) if b.enabled => {
+                    let id = b.id.strip_prefix("dispatch:")?;
+                    let review = load(&challenge_key("dispatch", &json!({"queue": id})));
+                    Some((id.to_string(), review["id"].clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let _ = save("drawn_dispatch", &Value::Object(shown));
         items
     }
     fn markers() -> Vec<panel::Marker> {
@@ -4023,6 +4039,37 @@ mod tests {
         assert_eq!(enabled(&items, "dispatch:entry/1"), Some(true));
         press("dispatch:entry/1");
         EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&[][..])));
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_dispatch_press_acts_only_on_the_review_on_screen() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+        let executed = || EXECUTED.with(|v| v.borrow().clone().unwrap_or_default());
+        refresh();
+        let key = challenge_key("dispatch", &json!({"queue": "entry/1"}));
+        // A review saved by a drawing that never reached the screen.
+        let mut unseen = load(&key);
+        unseen["id"] = json!("unseen");
+        unseen["printer"] = json!("bench");
+        save(&key, &unseen).unwrap();
+        press("dispatch:entry/1");
+        assert!(executed().is_empty());
+        // Once drawn, the next press acts, for that entry alone.
+        Print::render();
+        press("dispatch:entry/1");
+        assert_eq!(executed(), ["dispatch"]);
+        // A drawing without the queue offers no Dispatch, so an old review is not used.
+        EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+        save("queue_silent", &json!(true)).unwrap();
+        let items = Print::render();
+        assert_eq!(enabled(&items, "dispatch:entry/2"), None);
+        press("dispatch:entry/2");
+        assert!(executed().is_empty());
         EXECUTED.with(|v| *v.borrow_mut() = None);
         HUNG.with(|v| *v.borrow_mut() = None);
     }
