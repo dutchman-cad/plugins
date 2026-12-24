@@ -2,7 +2,8 @@
 """Write the license notices a package carries, into the folder given.
 
 THIRD-PARTY-NOTICES.txt lists every crate the packaged programs and components depend on,
-with its license texts. licenses/<project>/ holds the license and NOTICE files of the
+with its license texts. RUST-LIBRARY-NOTICES.html is the Rust standard library's notices page,
+as the toolchain ships it, because Cargo does not list that library. licenses/<project>/ holds the license and NOTICE files of the
 first-party siblings. Build and dev dependencies are left out. Crates for every platform are
 listed, so all packages carry the same file.
 
@@ -310,7 +311,23 @@ def cargo_metadata(workspace: Path) -> dict:
     return json.loads(result.stdout)
 
 
-def write(output: Path, root: Path = ROOT, metadata=cargo_metadata) -> list[str]:
+def library_notices(sysroot: Path | None = None) -> str:
+    """The standard library's copyright page from the Rust toolchain, unchanged."""
+    if sysroot is None:
+        result = subprocess.run([os.environ.get("RUSTC", "rustc"), "--print", "sysroot"], cwd=ROOT,
+                                capture_output=True, encoding="utf-8")
+        if result.returncode:
+            raise Refused(f"rustc --print sysroot failed:\n{result.stderr.strip()}")
+        sysroot = Path(result.stdout.strip())
+    path = sysroot / "share/doc/rust/COPYRIGHT-library.html"
+    text = path.read_bytes().decode("utf-8") if path.is_file() else ""
+    if not text.strip():
+        raise Refused(f"The Rust toolchain has no standard library notices at {path}. "
+                      "Install a toolchain with rustup, then run this again.")
+    return text
+
+
+def write(output: Path, root: Path = ROOT, metadata=cargo_metadata, library=library_notices) -> list[str]:
     everything, third_party = [], []
     for folder, roots in WORKSPACES:
         found = metadata((root / folder).resolve())
@@ -319,6 +336,7 @@ def write(output: Path, root: Path = ROOT, metadata=cargo_metadata) -> list[str]
     text, remarks = notices(third_party)
     files = sibling_files(root, third_party)
     files["THIRD-PARTY-NOTICES.txt"] = text
+    files["RUST-LIBRARY-NOTICES.html"] = library()
     if (output / "licenses").exists():
         shutil.rmtree(output / "licenses")
     for name, content in files.items():

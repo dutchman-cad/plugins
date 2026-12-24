@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("Linux-X64", "macOS-ARM64", "Windows-X64")
 PINS = ("BRIDGE_REV", "DUTCHMAN_REV", "PRINT_REV")
 # What scripts/license-notices.py must have written. A sibling may bring more files.
-NOTICES = ("THIRD-PARTY-NOTICES.txt", "licenses/cadmpeg/LICENSE",
+NOTICES = ("THIRD-PARTY-NOTICES.txt", "RUST-LIBRARY-NOTICES.html", "licenses/cadmpeg/LICENSE",
            "licenses/bridge/LICENSE-MIT", "licenses/bridge/LICENSE-APACHE",
            *(f"licenses/{name}/{file}" for name in ("dutchman", "pilot", "print")
              for file in ("LICENSE", "NOTICE")))
