@@ -82,9 +82,10 @@ fn the_newest_five_are_listed_and_queued_ones_take_no_place() {
     assert!(headed(&items));
     let shown = rows(&items);
     assert_eq!(shown.len(), 5);
+    // Its time is long over; time_left has a test of its own.
     assert_eq!(
         shown[0],
-        "Part 7 — estimated 1 h 2 min — waits until 2026-12-23 22:19:56 UTC"
+        "Part 7 — estimated 1 h 2 min — removed in less than a minute if not queued"
     );
     assert!(!says(&items, "Part 6 "), "it is in the queue's own list");
     assert!(shown[4].starts_with("Part 2 "));
