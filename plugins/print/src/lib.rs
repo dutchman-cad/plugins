@@ -1562,10 +1562,12 @@ impl panel::Guest for Print {
                                         "This printer is no longer available. Choose another printer.",
                                     ));
                                 }
+                                // Every press sends this too. Nothing is saved, and so
+                                // nothing can fail, when it names the selected printer.
                                 if id != load("printer") {
                                     save("moved", &Value::Null)?;
+                                    save("printer", &id)?;
                                 }
-                                save("printer", &id)?;
                             }
                         }
                         panel::Value::Text(s)
@@ -1574,7 +1576,10 @@ impl panel::Guest for Print {
                         {
                             // Every press sends every field. One shown shortened keeps its value.
                             if *s != profile_shown(key) {
-                                save(key, &json!(s))?
+                                let saved = save(key, &json!(s));
+                                if !must_go_out(&action.id) {
+                                    saved?;
+                                }
                             }
                         }
                         _ => {}
@@ -4187,18 +4192,29 @@ mod tests {
     #[test]
     fn stop_and_cancel_go_out_when_nothing_can_be_saved() {
         use panel::Guest;
-        for entry in ["stop", "cancel", "pause"] {
+        for (entry, profile) in [
+            ("stop", ""),
+            ("stop", "changed"),
+            ("cancel", ""),
+            ("cancel", "changed"),
+            ("pause", ""),
+        ] {
             fresh_panel();
             HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
             EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
-            Print::render();
+            let (_, shown) = dropdown(&Print::render());
             let params = action_params(entry);
             let challenge = review(entry, &params).unwrap();
             keep_check_note("bench", "Check the printer.").unwrap();
             DISK_FULL.with(|v| *v.borrow_mut() = true);
+            // As the hosts do, with every field of the panel.
+            let mut inputs = vec![("printer".to_string(), panel::Value::Selected(shown))];
+            for key in ["printer_profile", "print_profile", "filament_profile"] {
+                inputs.push((key.into(), panel::Value::Text(profile.into())));
+            }
             let handled = Print::handle(panel::Event::Action(panel::Action {
                 id: entry.into(),
-                inputs: vec![],
+                inputs,
                 camera: None,
             }));
             HUNG.with(|v| *v.borrow_mut() = None);
