@@ -299,7 +299,8 @@ If a queue request gets no answer, the panel leaves the queue alone until the ne
 appears only with a proposed printer and shows a fresh Start summary for personal
 approval, using the same physical confirmation flow as Print. Bed clearance needs its
 own separate approval. Each challenge is sent once; dispatch is never retried. A press
-acts only on the summary the panel shows: a review it has not drawn yet is shown first.
+acts only on the summary the panel shows: for a review it has not drawn yet, the press asks
+for it, says so and starts nothing.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear
