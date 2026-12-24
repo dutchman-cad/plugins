@@ -46,6 +46,17 @@ WITHOUT_TEXT = {
     "rumqttc": "published without one. It is Apache-2.0, whose text is in LICENSE-APACHE; "
                "its copyright notice is not reproduced.",
 }
+# Crates that publish no license file, and the crate of the same project whose text covers them.
+# Used only while both have the same version and license expression.
+TEXT_FROM = {
+    **dict.fromkeys(("cranelift-assembler-x64", "cranelift-bitset"), "cranelift-codegen"),
+    **dict.fromkeys((
+        "pulley-interpreter", "pulley-macros", "wasmtime-internal-component-macro",
+        "wasmtime-internal-component-util", "wasmtime-internal-core",
+        "wasmtime-internal-jit-debug", "wasmtime-internal-jit-icache-coherence",
+        "wasmtime-internal-versioned-export-macros", "wasmtime-internal-wit-bindgen",
+        "wasmtime-wasi-io"), "wasmtime"),
+}
 # Crates allowed under a license outside ALLOWED, only while their expression stays the same.
 EXCEPTIONS = {
     "option-ext": ("MPL-2.0", "used unmodified; its source is at the repository above."),
@@ -230,6 +241,12 @@ def notices(packages: list[dict]) -> tuple[str, list[str]]:
         reason = None
         if not any(is_license for _, _, is_license in found):
             reason = WITHOUT_TEXT.get(name)
+            donor = unique.get((TEXT_FROM.get(name), version))
+            if donor is not None and donor.get("license") == expression:
+                lent = [text for text in crate_texts(donor) if text[2]]
+                if lent:
+                    found += lent
+                    reason = f"the text of {donor['name']} {version}, from the same project, is used."
             if reason is None:
                 problems.append(f"{crate}: no license text in its source folder ({expression}).")
                 continue

@@ -61,6 +61,24 @@ class Notices(unittest.TestCase):
         for expression in ("GPL-3.0", "SSPL-1.0"):
             self.assertIn("option-ext", self.refused(self.crate("option-ext", license=expression)))
 
+    def test_a_text_from_the_same_project_needs_the_same_version_and_license(self):
+        license = "Apache-2.0 WITH LLVM-exception"
+        bare = self.crate("wasmtime-wasi-io", license=license, files={}, version="2.0.0")
+
+        def donor(**changes):
+            return self.crate("wasmtime", **{"license": license, "version": "2.0.0",
+                                             "files": {"LICENSE": "project text"}, **changes})
+
+        text, _ = notices.notices([bare, donor()])
+        self.assertIn("[1] wasmtime 2.0.0 (LICENSE), wasmtime-wasi-io 2.0.0 (LICENSE)", text)
+        self.assertIn("the text of wasmtime 2.0.0, from the same project, is used", text)
+        self.assertEqual(text.count("project text"), 1)
+        for other in ([], [donor(version="2.0.1")], [donor(license="MIT")]):
+            self.assertIn("wasmtime-wasi-io 2.0.0: no license text", self.refused(bare, *other))
+        (self.root / "registry/wasmtime-2.0.0/LICENSE").unlink()
+        self.assertIn("wasmtime-wasi-io 2.0.0: no license text",
+                      self.refused(bare, donor(files={"NOTICE": "n"})))
+
     def test_either_license_may_satisfy_a_choice(self):
         for expression in ("MIT OR Apache-2.0", "MIT/Apache-2.0", "Apache-2.0 WITH LLVM-exception OR MIT",
                            "(MIT OR Apache-2.0) AND Unicode-3.0"):
