@@ -1760,9 +1760,6 @@ impl panel::Guest for Print {
         let fleet = load("printers");
         let fleet = fleet.as_array().cloned().unwrap_or_default();
         let selected = load("printer");
-        let _ = save("drawn", &selected);
-        let drawn: Vec<&Value> = fleet.iter().take(64).map(|p| &p["id"]).collect();
-        let _ = save("drawn_ids", &json!(drawn));
         let current = fleet.iter().find(|p| p["id"] == selected);
         let active = fleet.iter().filter(|p| busy(p)).max_by(|a, b| {
             (a["state"] == "printing")
@@ -1969,6 +1966,11 @@ impl panel::Guest for Print {
             })
             .collect();
         let _ = save("drawn_dispatch", &Value::Object(shown));
+        // Noted last: a drawing that is dropped or fails leaves the old one on screen, and
+        // presses are checked against what is there.
+        let _ = save("drawn", &selected);
+        let drawn: Vec<&Value> = fleet.iter().take(64).map(|p| &p["id"]).collect();
+        let _ = save("drawn_ids", &json!(drawn));
         items
     }
     fn markers() -> Vec<panel::Marker> {
