@@ -77,9 +77,10 @@ jobs:
           persist-credentials: false
       - name: Create scratch directory
         run: mkdir -p "$TMPDIR"
-      - name: Install Rust stable
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: 1.101.0
           targets: wasm32-wasip2
       - name: Build components and enforce the 16 MiB cap
         run: |
@@ -148,8 +149,10 @@ jobs:
           persist-credentials: false
       - name: Create scratch directory
         run: mkdir -p .build-tmp
-      - name: Install Rust stable
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.101.0
       - name: Build host and Print companion
         run: ./scripts/build-binaries.sh
       - name: Download built components
