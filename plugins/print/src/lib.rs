@@ -3266,7 +3266,7 @@ mod tests {
         assert!(load("error").is_null());
         // A JSON event's number is the count, not the one typed before. Only a count above
         // one makes the panel report a reply with a single entry.
-        answer(201, json!({"id": "c"}));
+        answer(201, &json!({"id": "c"}));
         Print::handle(panel::Event::Action(panel::Action {
             id: "queue-any".into(),
             inputs: vec![("copies".into(), panel::Value::Number(3.0))],
