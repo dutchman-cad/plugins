@@ -317,7 +317,7 @@ fn review(entry: &str, params: &Value) -> Result<Value, E> {
     if entry == "dispatch" {
         remember_dispatch(&key)?;
     }
-    save(&key, &Value::Null)?;
+    store::remove(&key)?;
     let mut challenge = if entry == "dispatch" {
         api_body(
             &format!("/api/v1/queue/{}/confirmations", encode(queue_id(params)?)),
@@ -425,38 +425,49 @@ fn says_not_sent(text: &str) -> bool {
         .iter()
         .any(|phrase| lower.contains(phrase))
 }
-/// Drops every cached review; rendering asks the service for fresh ones.
+/// Drops every cached review; rendering asks the service for fresh ones. Keys are removed
+/// rather than emptied: the store holds only so many, also from one run to the next.
 fn forget_reviews() -> Result<(), E> {
-    for action in [
-        "print", "cancel", "pause", "resume", "clear", "stop", "dispatch",
-    ] {
-        save(&format!("challenge_{action}"), &Value::Null)?;
-    }
-    for key in load("dispatch_reviews").as_array().into_iter().flatten() {
-        if let Some(key) = key.as_str() {
-            save(key, &Value::Null)?;
+    for key in store::keys()? {
+        if key.starts_with("challenge_") {
+            store::remove(&key)?;
         }
     }
-    save("dispatch_reviews", &json!([]))
+    store::remove("dispatch_reviews")
 }
 /// Most dispatch reviews kept at once; the queue shows 20 entries a page.
 const DISPATCH_REVIEWS: usize = 40;
-/// Lists the dispatch review keys in use, so that they can all be dropped.
-fn remember_dispatch(key: &str) -> Result<(), E> {
-    let mut keys: Vec<Value> = load("dispatch_reviews")
+fn dispatch_keys() -> Vec<String> {
+    load("dispatch_reviews")
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if keys.iter().any(|k| k == key) {
-        return Ok(());
-    }
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// Lists a dispatch review key, newest last, and removes those beyond the limit and any
+/// that no list names, such as ones an earlier version left behind.
+fn remember_dispatch(key: &str) -> Result<(), E> {
+    let mut keys = dispatch_keys();
+    keys.retain(|k| k != key);
     while keys.len() >= DISPATCH_REVIEWS {
-        if let Some(oldest) = keys.first().and_then(Value::as_str) {
-            save(oldest, &Value::Null)?;
-        }
-        keys.remove(0);
+        store::remove(&keys.remove(0))?;
     }
-    keys.push(json!(key));
+    for stored in store::keys()? {
+        if stored.starts_with("challenge_dispatch") && stored != key && !keys.contains(&stored) {
+            store::remove(&stored)?;
+        }
+    }
+    keys.push(key.into());
+    save("dispatch_reviews", &json!(keys))
+}
+/// Removes the review of a queue entry that is going away.
+fn drop_dispatch(key: &str) -> Result<(), E> {
+    store::remove(key)?;
+    let mut keys = dispatch_keys();
+    keys.retain(|k| k != key);
     save("dispatch_reviews", &json!(keys))
 }
 /// Adds the panel's "nothing happened" line unless the service text already says nothing was sent.
@@ -501,9 +512,7 @@ fn execute(entry: &str, params: &Value) -> Result<Value, E> {
         }
         "queue-remove" => {
             let path = format!("/api/v1/queue/{}", encode(queue_id(params)?));
-            if load(&challenge_key("dispatch", params))["queue"] == params["queue"] {
-                save(&challenge_key("dispatch", params), &Value::Null)?;
-            }
+            drop_dispatch(&challenge_key("dispatch", params))?;
             return queue_write(&path, net::Method::Delete, None, NO_CHANGE_REPLY);
         }
         "queue-move" => {
@@ -1513,8 +1522,9 @@ impl panel::Guest for Print {
                     let pending = load("review_pending");
                     save("review_pending", &Value::Null)?;
                     if let Some(entry) = pending["entry"].as_str() {
-                        // With no answer to the status, a review would only wait as well.
-                        if printers().is_ok() {
+                        // After no answer or a slow one, a review could run past the panel's
+                        // time limit, and the failure would not be shown.
+                        if printers().is_ok() && may_draw() {
                             let _ = review(entry, &pending["params"]);
                         }
                     }
@@ -1769,6 +1779,8 @@ mod tests {
         static EXECUTED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
         // While set, requests are answered by path; this path alone gets no answer.
         static HUNG: RefCell<Option<String>> = const { RefCell::new(None) };
+        // While set, every request takes so long that the call's drawing time is used up.
+        static SLOW: RefCell<bool> = const { RefCell::new(false) };
         static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
         static REQUESTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
@@ -1797,6 +1809,13 @@ mod tests {
             VALUES.with(|v| v.borrow_mut().insert(key.into(), value.into()));
             Ok(())
         }
+        pub fn remove(key: &str) -> Result<(), E> {
+            VALUES.with(|v| v.borrow_mut().remove(key));
+            Ok(())
+        }
+        pub fn keys() -> Result<Vec<String>, E> {
+            Ok(VALUES.with(|v| v.borrow().keys().cloned().collect()))
+        }
     }
     pub mod net {
         use super::*;
@@ -1804,6 +1823,9 @@ mod tests {
             MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
         };
         pub fn fetch(req: &Request) -> Result<Response, E> {
+            if SLOW.with(|v| *v.borrow()) {
+                save("started", &json!(now() - DRAW_SECONDS - 1)).unwrap();
+            }
             if let Some(hung) = HUNG.with(|v| v.borrow().clone()) {
                 REQUESTS.with(|v| v.borrow_mut().push(req.url.clone()));
                 return routed(&hung, req);
@@ -2973,7 +2995,7 @@ mod tests {
             ]),
             "/api/v1/jobs/job" => json!({"name": "Part"}),
             "/api/v1/confirmations" => review(&body["action"], body["job"].clone()),
-            "/api/v1/queue/entry%2F1/confirmations" | "/api/v1/queue/entry%2F2/confirmations" => {
+            _ if path.starts_with("/api/v1/queue/") && path.ends_with("/confirmations") => {
                 review(&json!("start"), json!("job"))
             }
             _ => panic!("unexpected request: {path}"),
@@ -3271,5 +3293,99 @@ mod tests {
                 "Not possible."
             );
         }
+    }
+
+    fn review_keys() -> Vec<String> {
+        VALUES.with(|v| {
+            v.borrow()
+                .keys()
+                .filter(|k| k.starts_with("challenge_dispatch"))
+                .cloned()
+                .collect()
+        })
+    }
+    fn review_dispatch(n: usize) -> String {
+        let params = json!({"queue": format!("entry/{n}"), "printer": "bench"});
+        review("dispatch", &params).unwrap();
+        challenge_key("dispatch", &params)
+    }
+
+    #[test]
+    fn dispatch_reviews_do_not_fill_the_store() {
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        // Left behind by an earlier version: empty, and in no list.
+        for key in ["challenge_dispatch", "challenge_dispatch_00"] {
+            save(key, &Value::Null).unwrap();
+        }
+        let first = review_dispatch(0);
+        assert_eq!(review_keys(), [first.clone()]);
+        let second = review_dispatch(1);
+        for n in 2..DISPATCH_REVIEWS {
+            review_dispatch(n);
+        }
+        let count = VALUES.with(|v| v.borrow().len());
+        assert_eq!(review_keys().len(), DISPATCH_REVIEWS);
+        assert!(!load(&first).is_null());
+        // One more drops the oldest only, and many more add no keys.
+        review_dispatch(DISPATCH_REVIEWS);
+        assert!(load(&first).is_null());
+        assert!(!load(&second).is_null());
+        for n in DISPATCH_REVIEWS + 1..1100 {
+            review_dispatch(n);
+        }
+        assert_eq!(VALUES.with(|v| v.borrow().len()), count);
+        forget_reviews().unwrap();
+        assert!(review_keys().is_empty());
+        assert!(load("dispatch_reviews").is_null());
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn removing_a_queued_job_drops_its_review() {
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        let gone = review_dispatch(1);
+        let kept = review_dispatch(2);
+        HUNG.with(|v| *v.borrow_mut() = None);
+        REPLIES.with(|v| v.borrow_mut().push_back(reply(204, b"")));
+        press("remove:entry/1");
+        assert_eq!(review_keys(), [kept.clone()]);
+        assert_eq!(load("dispatch_reviews"), json!([kept]));
+        assert!(load(&gone).is_null());
+    }
+
+    #[test]
+    fn a_slow_status_read_after_a_failed_command_asks_no_review() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        SLOW.with(|v| *v.borrow_mut() = true);
+        save(
+            "review_pending",
+            &json!({"entry": "stop", "params": {"printer": "bench"}}),
+        )
+        .unwrap();
+        Print::handle(panel::Event::Executed(panel::Executed {
+            entry: "stop".into(),
+            outcome: Err("The printer refused the command.".into()),
+        }))
+        .unwrap();
+        assert_eq!(requests(), ["local:dutchman-print/api/v1/printers"]);
+        assert_eq!(load("error"), "The printer refused the command.");
+        SLOW.with(|v| *v.borrow_mut() = false);
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn every_panel_call_notes_when_it_started() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        save("started", &json!(1)).unwrap();
+        let before = now();
+        Print::handle(panel::Event::Refresh).unwrap();
+        assert!(load("started").as_u64().unwrap() >= before);
+        HUNG.with(|v| *v.borrow_mut() = None);
     }
 }
