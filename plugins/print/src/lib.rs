@@ -65,6 +65,9 @@ const NO_CHANGE_REPLY: &str = "The print service did not answer. The queue may o
 const CHECK_QUEUE: &str =
     "The queue may or may not have changed: check the queue before you try again.";
 const OLD_STATUS_START: &str = "This status may be old. Refresh the panel, then press again.";
+const REVIEW_FIRST: &str =
+    "Nothing was dispatched yet. Read the review for this job below, then press Dispatch again.";
+const NOT_OFFERED: &str = "Nothing was dispatched: that job had no Dispatch on the panel. Read the panel, then press again.";
 const NOT_READ: &str =
     "Not read: the print service is slow or did not answer. It is read again at the next refresh.";
 /// The host's two transport failures: no reply came back.
@@ -1310,7 +1313,14 @@ fn render_overview(items: &mut Vec<panel::Item>, fleet: &[Value], selected: &Val
         ));
     }
 }
-fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, fleet: &[Value]) {
+/// `offered` gets the proposed printer of each queued job that has a Dispatch button.
+fn render_farm(
+    items: &mut Vec<panel::Item>,
+    job: &Value,
+    selected: &Value,
+    fleet: &[Value],
+    offered: &mut serde_json::Map<String, Value>,
+) {
     items.push(panel::Item::Heading("Farm queue".into()));
     let ready = job["state"] == "ready";
     items.push(button(
@@ -1386,6 +1396,7 @@ fn render_farm(items: &mut Vec<panel::Item>, job: &Value, selected: &Value, flee
                 let mut params = json!({"queue": id, "printer": printer});
                 let challenge = load(&challenge_key("dispatch", &params));
                 params["job"] = challenge["job"].clone();
+                offered.insert(id.to_string(), json!(printer));
                 reviewed_button_params(
                     items,
                     "dispatch",
@@ -1537,14 +1548,22 @@ impl panel::Guest for Print {
                     let params = json!({"queue": id});
                     let challenge = load(&challenge_key("dispatch", &params));
                     let params = json!({"queue": id, "printer": challenge["printer"], "job": challenge["job"]});
-                    if !challenge_matches(&challenge, &params) {
-                        // Rendering obtains a fresh proposal and review before another press.
-                        Ok(())
-                    } else if load("stale") == true {
+                    let shown = load("drawn_dispatch")[&id].clone();
+                    if load("stale") == true {
                         Err(invalid(OLD_STATUS_START))
-                    } else if load("drawn_dispatch")[&id] != challenge["id"] {
-                        // Not the review on screen: the next drawing shows it first.
-                        Ok(())
+                    } else if !challenge_matches(&challenge, &params)
+                        || shown["review"] != challenge["id"]
+                        || shown["printer"] != challenge["printer"]
+                    {
+                        // The review is not the one on screen. It is asked for here, for the
+                        // printer shown: a slow drawing may never get as far as asking.
+                        match shown["printer"].as_str() {
+                            Some(printer) => {
+                                review("dispatch", &json!({"queue": id, "printer": printer}))?;
+                                Err(invalid(REVIEW_FIRST))
+                            }
+                            None => Err(invalid(NOT_OFFERED)),
+                        }
                     } else {
                         drop_check_note(&params["printer"])?;
                         host::request_execute(
@@ -1853,15 +1872,22 @@ impl panel::Guest for Print {
                 items.push(text(explanation));
             }
         }
-        render_farm(&mut items, &job, &selected, &fleet);
+        let mut offered = serde_json::Map::new();
+        render_farm(&mut items, &job, &selected, &fleet, &mut offered);
         // A dispatch press acts only on the review this drawing shows.
         let shown: serde_json::Map<String, Value> = items
             .iter()
             .filter_map(|item| match item {
                 panel::Item::Button(b) if b.enabled => {
                     let id = pressed_id(&b.id, "dispatch:")?;
+                    let printer = offered.get(&id)?.clone();
                     let review = load(&challenge_key("dispatch", &json!({"queue": id})));
-                    Some((id, review["id"].clone()))
+                    let review = if review["printer"] == printer {
+                        review["id"].clone()
+                    } else {
+                        Value::Null
+                    };
+                    Some((id, json!({"printer": printer, "review": review})))
                 }
                 _ => None,
             })
@@ -1929,6 +1955,8 @@ mod tests {
         static SLOW: RefCell<bool> = const { RefCell::new(false) };
         // While set, the small service queues one job with this id.
         static QUEUED: RefCell<Option<String>> = const { RefCell::new(None) };
+        // While set, a request for this path uses up the call's drawing time.
+        static SLOW_AT: RefCell<Option<String>> = const { RefCell::new(None) };
         static PANEL_MOCK: RefCell<bool> = const { RefCell::new(false) };
         static REQUESTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static VALUES: RefCell<std::collections::HashMap<String, Vec<u8>>> = RefCell::default();
@@ -1971,7 +1999,12 @@ mod tests {
             MeshBody, MeshFormat, MeshQuality, Method, Request, Response,
         };
         pub fn fetch(req: &Request) -> Result<Response, E> {
-            if SLOW.with(|v| *v.borrow()) {
+            let slow_here = SLOW_AT.with(|v| {
+                v.borrow()
+                    .as_ref()
+                    .is_some_and(|path| req.url.ends_with(path.as_str()))
+            });
+            if slow_here || SLOW.with(|v| *v.borrow()) {
                 save("started", &json!(now() - DRAW_SECONDS - 1)).unwrap();
             }
             if let Some(hung) = HUNG.with(|v| v.borrow().clone()) {
@@ -3852,6 +3885,32 @@ mod tests {
         EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&["stop".into()][..])));
         assert_eq!(load("challenge_stop")["printer"], "bench");
         assert!(requests().is_empty());
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_dispatch_press_without_a_review_asks_for_one_and_says_why() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+        // The first job's review takes so long that the second is drawn without one.
+        SLOW_AT.with(|v| *v.borrow_mut() = Some("/queue/entry%2F1/confirmations".into()));
+        let items = refresh();
+        SLOW_AT.with(|v| *v.borrow_mut() = None);
+        assert_eq!(enabled(&items, "dispatch:entry/2"), Some(true));
+        assert_eq!(load("drawn_dispatch").as_object().unwrap().len(), 2);
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        press("dispatch:entry/2");
+        assert_eq!(
+            requests(),
+            ["local:dutchman-print/api/v1/queue/entry%2F2/confirmations"]
+        );
+        EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&[][..])));
+        assert!(says(&Print::render(), REVIEW_FIRST));
+        press("dispatch:entry/2");
+        EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&["dispatch".into()][..])));
         EXECUTED.with(|v| *v.borrow_mut() = None);
         HUNG.with(|v| *v.borrow_mut() = None);
     }
