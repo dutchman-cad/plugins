@@ -235,6 +235,18 @@ async fn one_stop_press_asks_while_the_start_has_no_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_drawing_that_hangs_does_not_hold_up_a_stop_during_a_start() {
+    let fake = slow_print();
+    fake.too_early.lock().unwrap().insert("stop", 1);
+    // Only the first drawing, which opens the panel, comes in time.
+    fake.drawings.lock().unwrap().extend(["ok", "hangs"]);
+    let lines = [(0, "print"), (200, "stop"), (0, "quit"), (1500, "stop")];
+    let log = typed(fake, true, &lines).await;
+    let answered = log.iter().position(|l| l == "answer print").unwrap();
+    assert_eq!(says(&log[..answered], "run stop"), 1, "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn closing_at_once_names_a_stop_that_was_not_sent() {
     let fake = slow_print();
     fake.too_early.lock().unwrap().insert("stop", 2);

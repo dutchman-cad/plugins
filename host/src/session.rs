@@ -300,12 +300,19 @@ impl<'a, C: Calls> Session<'a, C> {
         } else {
             press(urgent.id.clone())
         };
-        self.report_event(event).await;
-        if !overtakes || self.stop_waits() {
-            return;
+        if !overtakes {
+            return self.report_event(event).await;
         }
         // The plugin asks the service what a Stop would end before it asks for the Stop. The call
-        // under way threw that review away, so this press may only have read it again.
+        // under way threw that review away, so this press may only read it again. It is pressed
+        // once more before a drawing, which a slow service could hold up.
+        self.redraw = true;
+        if let Err(e) = self.handled(event).await {
+            self.calls.warn(&format!("Panel call failed: {e:#}"));
+        }
+        if self.stop_waits() {
+            return;
+        }
         if !self.input.urgent_waits() {
             self.report_event(press(urgent.id.clone())).await;
         }
@@ -326,13 +333,22 @@ impl<'a, C: Calls> Session<'a, C> {
     }
 
     async fn event(&mut self, event: Event) -> Result<()> {
+        if let Some(handled) = self.handled(event).await? {
+            self.draw(handled).await?;
+        }
+        Ok(())
+    }
+
+    /// Gives an event to the plugin and takes what it asks for. Returns the instance if there is
+    /// nothing but a drawing left to do.
+    async fn handled(&mut self, event: Event) -> Result<Option<Handled<C::Instance>>> {
         let pressed = match &event {
             Event::Action(action) => Some(action.id.clone()),
             _ => None,
         };
         let mut handled = match self.handle(event).await {
             Step::Done(result) => result?,
-            Step::GoesOn => return Ok(()),
+            Step::GoesOn => return Ok(None),
             Step::Dropped => {
                 if let Some(id) = pressed {
                     self.calls.say(&format!(
@@ -340,12 +356,12 @@ impl<'a, C: Calls> Session<'a, C> {
                     ));
                 }
                 self.refresh.retry(Instant::now());
-                return Ok(());
+                return Ok(None);
             }
         };
         let queued = std::mem::take(&mut handled.queued);
         if queued.is_empty() {
-            return self.draw(handled).await;
+            return Ok(Some(handled));
         }
         // A machine action goes to its question at once. Other work may wait for one drawing;
         // another follows it, so a problem with this one needs no message.
@@ -353,7 +369,7 @@ impl<'a, C: Calls> Session<'a, C> {
             let _ = tokio::time::timeout(DRAWING_FIRST, self.draw(handled)).await;
         }
         self.waiting.extend(queued);
-        Ok(())
+        Ok(None)
     }
 
     async fn handle(&mut self, event: Event) -> Step<Result<Handled<C::Instance>>> {
