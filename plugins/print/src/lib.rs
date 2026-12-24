@@ -1061,8 +1061,8 @@ fn idle_summary(printers: usize) -> String {
     format!("{} idle", plural(printers as u64, "printer"))
 }
 /// Counts as the farm summary does: an offline printer is not idle, nor is one whose bed needs a
-/// check first.
-fn widget_summary(fleet: &[Value]) -> String {
+/// check first. Two short lines at most: the host refuses a longer status, and the panel with it.
+fn widget_summary(fleet: &[Value]) -> Vec<String> {
     let FarmCounts {
         total,
         idle,
@@ -1072,13 +1072,16 @@ fn widget_summary(fleet: &[Value]) -> String {
     let printers = plural(total as u64, "printer");
     let need = if bed_check == 1 { "needs" } else { "need" };
     if idle == total {
-        idle_summary(idle)
+        vec![idle_summary(idle)]
     } else if bed_check == 0 {
-        format!("{idle} of {printers} idle")
+        vec![format!("{idle} of {printers} idle")]
     } else if bed_check == total {
-        format!("{printers} {need} a bed check")
+        vec![format!("{printers} {need} a bed check")]
     } else {
-        format!("{idle} of {printers} idle, {bed_check} {need} a bed check")
+        vec![
+            format!("{idle} of {printers} idle"),
+            format!("{bed_check} {need} a bed check"),
+        ]
     }
 }
 /// Readable text for a slicing estimate; absent fields are omitted.
@@ -1999,7 +2002,7 @@ impl panel::Guest for Print {
             )
         } else {
             (
-                vec![widget_summary(&fleet)],
+                widget_summary(&fleet),
                 None,
                 if fleet
                     .iter()
@@ -3165,28 +3168,28 @@ mod tests {
         let idle = json!({"state": "idle"});
         assert_eq!(
             widget_summary(std::slice::from_ref(&offline)),
-            "0 of 1 printer idle"
+            ["0 of 1 printer idle"]
         );
         assert_eq!(
             widget_summary(&[idle.clone(), offline]),
-            "1 of 2 printers idle"
+            ["1 of 2 printers idle"]
         );
         assert_eq!(
             widget_summary(std::slice::from_ref(&idle)),
-            "1 printer idle"
+            ["1 printer idle"]
         );
         let check = json!({"state": "idle", "needs_clearing": true});
         assert_eq!(
             widget_summary(std::slice::from_ref(&check)),
-            "1 printer needs a bed check"
+            ["1 printer needs a bed check"]
         );
         assert_eq!(
             widget_summary(&[check.clone(), check.clone()]),
-            "2 printers need a bed check"
+            ["2 printers need a bed check"]
         );
         assert_eq!(
             widget_summary(&[idle, check]),
-            "1 of 2 printers idle, 1 needs a bed check"
+            ["1 of 2 printers idle", "1 needs a bed check"]
         );
     }
     #[test]
