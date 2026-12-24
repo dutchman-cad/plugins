@@ -1100,7 +1100,9 @@ class PrintSmoke(unittest.TestCase):
         self.assertLess(first.index("Upload 7"), first.index("Upload 6"))
         self.assertIn("2 more not shown", first)
         self.assertNotIn("Upload 2", first)
-        self.assertIn("Upload 6 — estimated 1 h 2 min — already in the queue", second)
+        self.assertNotIn("Upload 6 — estimated", second.split("Waiting jobs")[1])
+        self.assertIn("(id=queue-add:up/2)", second)
+        self.assertIn("1 more not shown", second)
         self.assertIn("(id=queue-add:up/7)", second)
         self.assertNotIn("(id=queue-add:up/6)", second)
         posts = [r for r in self.requests if r[1] == "POST" and r[2] == "/api/v1/queue"]

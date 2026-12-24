@@ -72,7 +72,7 @@ fn rows(items: &[panel::Item]) -> Vec<String> {
 }
 
 #[test]
-fn the_newest_five_are_listed_and_only_unqueued_ones_have_a_button() {
+fn the_newest_five_are_listed_and_queued_ones_take_no_place() {
     let jobs: Vec<Value> = [3, 7, 1, 6, 2, 5, 4]
         .into_iter()
         .map(|n| job(n, n == 6))
@@ -86,21 +86,19 @@ fn the_newest_five_are_listed_and_only_unqueued_ones_have_a_button() {
         shown[0],
         "Part 7 — estimated 1 h 2 min — waits until 2026-12-23 22:19:56 UTC"
     );
-    assert_eq!(
-        shown[1],
-        "Part 6 — estimated 1 h 2 min — already in the queue"
-    );
-    assert!(shown[4].starts_with("Part 3 "));
+    assert!(!says(&items, "Part 6 "), "it is in the queue's own list");
+    assert!(shown[4].starts_with("Part 2 "));
     assert_eq!(
         buttons(&items),
         [
             "queue-add:job-7",
             "queue-add:job-5",
             "queue-add:job-4",
-            "queue-add:job-3"
+            "queue-add:job-3",
+            "queue-add:job-2"
         ]
     );
-    assert!(says(&items, "2 more not shown"));
+    assert!(says(&items, "1 more not shown"));
     assert_eq!(enabled(&items, "stop"), Some(true));
 
     panel_with(Some(json!({"jobs": [job(1, false)], "more": true})));
@@ -108,8 +106,10 @@ fn the_newest_five_are_listed_and_only_unqueued_ones_have_a_button() {
     panel_with(Some(json!({"jobs": [job(1, false)], "more": false})));
     let items = refresh();
     assert!(!says(&items, "More jobs wait") && !says(&items, "more not shown"));
-    panel_with(Some(json!({"jobs": [], "more": false})));
-    assert!(says(&refresh(), "No jobs wait for this printer."));
+    for jobs in [json!([]), json!([job(1, true)])] {
+        panel_with(Some(json!({"jobs": jobs, "more": false})));
+        assert!(says(&refresh(), "No jobs wait for this printer."));
+    }
 }
 
 #[test]

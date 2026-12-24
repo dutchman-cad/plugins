@@ -107,6 +107,8 @@ fn render_jobs(items: &mut Vec<panel::Item>, printer: &str, list: &Value) {
     if unclear.len() != before {
         let _ = save("waiting_unclear", &json!(unclear));
     }
+    // Queued jobs have their own list. Here, copies would push out the jobs that still wait.
+    jobs.retain(|(_, job)| job["queued"] != true);
     if jobs.is_empty() {
         items.push(text("No jobs wait for this printer.".into()));
     }
@@ -156,9 +158,7 @@ fn job_line(id: &str, job: &Value) -> String {
             estimate_text(&json!({"seconds": seconds}))
         ));
     }
-    if job["queued"] == true {
-        line.push_str(" — already in the queue");
-    } else if let Some(until) = job["expires_at"].as_u64().filter(|t| *t <= LAST_TIME) {
+    if let Some(until) = job["expires_at"].as_u64().filter(|t| *t <= LAST_TIME) {
         line.push_str(&format!(" — waits until {}", time_text(&rfc3339(until))));
     }
     line
