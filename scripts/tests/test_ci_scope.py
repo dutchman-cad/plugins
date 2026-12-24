@@ -33,6 +33,10 @@ class Scope(unittest.TestCase):
         self.assertFalse(self.full(diff="+    let a = 1;"))
         self.assertFalse(self.full(diff="+#[cfg(test)]"))
 
+    def test_the_packaging_scripts_run_everything(self):
+        self.assertTrue(self.full(files="scripts/package-bundle.sh"))
+        self.assertTrue(self.full(files="scripts/build-binaries.sh"))
+
     def test_main_runs_everything(self):
         self.assertTrue(self.full(event="push"))
 

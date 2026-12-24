@@ -18,7 +18,7 @@ concurrency:
 env:
   BRIDGE_REV: 45c970bf5f3a702f4aa25a643407424b3fdf268e
   DUTCHMAN_REV: 0df4d2ee9758c6eaf430720a8b5ebc1b963d313c
-  PRINT_REV: 639cd9ac161d26b48bf7f8e46ff3fbf6ed0115ef
+  PRINT_REV: 0cb3a9f6e5ae1bde14624aece850cdc457731ae6
   CARGO_TARGET_DIR: ${{ github.workspace }}/plugins/target
   TMPDIR: ${{ github.workspace }}/plugins/.build-tmp
   CARGO_TERM_COLOR: always
@@ -36,7 +36,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: python3 -m unittest discover -s scripts/tests -p test_ci_scope.py
+      - run: python3 -m unittest discover -s scripts/tests
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,7 +107,9 @@ jobs:
           cargo clippy --locked --release --target wasm32-wasip2 -p dutchman-importer-common -- -D warnings
       - name: Test host
         if: matrix.check == 'test'
-        run: cargo test --locked --release
+        run: |
+          cargo test --locked --release
+          cargo test --locked --release -p dutchman-print-plugin
       - name: Build components and enforce the 16 MiB cap
         if: matrix.check == 'components'
         run: ./scripts/build-plugins.sh
@@ -201,9 +203,7 @@ jobs:
       - name: Test host on this OS
         run: cargo test --locked --release -p dutchman-plugins --lib --bins
       - name: Build host and Print companion
-        run: |
-          cargo build --locked --release -p dutchman-plugins --bin dutchman-plugins
-          cargo build --manifest-path ../print/Cargo.toml --locked --release --bin dutchman-print
+        run: ./scripts/build-binaries.sh
       - name: Download built components
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -213,19 +213,8 @@ jobs:
         env:
           EXE_SUFFIX: ${{ matrix.suffix }}
           ARCHIVE: dutchman-plugins-${{ runner.os }}-${{ runner.arch }}.tar.gz
-        run: |
-          mkdir -p bundle/examples
-          cp -R component-artifact/examples/. bundle/examples/
-          cp "target/release/dutchman-plugins${EXE_SUFFIX}" "target/release/dutchman-print${EXE_SUFFIX}" bundle/
-          cp README.md LICENSE-MIT LICENSE-APACHE ATTRIBUTION.md bundle/
-          # Exercise discovery from outside the package directory.
-          "bundle/dutchman-plugins${EXE_SUFFIX}" list
-          "bundle/dutchman-plugins${EXE_SUFFIX}" check bundle/examples/print
-          # A real terminal session: farm overview, then physical prompts answered n and y.
-          if [ "$RUNNER_OS" = Windows ]; then python -m pip install pywinpty==2.0.15; fi
-          PACKAGE_SESSION_SCRATCH=.build-tmp ${{ matrix.python }} tests/package_session.py bundle
-          # Artifact ZIPs discard executable bits; the inner tar preserves them.
-          tar -czf "$ARCHIVE" -C bundle .
+          PYTHON: ${{ matrix.python }}
+        run: ./scripts/package-bundle.sh
       - name: Upload portable package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

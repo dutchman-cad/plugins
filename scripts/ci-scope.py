@@ -17,7 +17,7 @@ PLATFORM = re.compile(
 )
 FILES = re.compile(
     r"^(.*/)?(Cargo\.toml|Cargo\.lock|build\.rs)$|^\.cargo/|^\.github/workflows/(ci|release)\.yml$"
-    r"|^scripts/ci-scope\.py$"
+    r"|^scripts/(ci-scope\.py|build-binaries\.sh|package-bundle\.sh|license-notices\.py)$"
 )
 
 

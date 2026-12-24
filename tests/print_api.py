@@ -14,6 +14,7 @@ import time
 import unittest
 from urllib.parse import urlsplit, parse_qs, unquote
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
 QUEUE_TARGET = Path.home() / ".cache/buildq/target/plugins" / f"{ROOT.name}-{hashlib.sha1(str(ROOT).encode()).hexdigest()[:8]}"
@@ -659,7 +660,8 @@ class PrintSmoke(unittest.TestCase):
         self.assertEqual(self.state, "idle")
 
     def panel_buttons(self, output):
-        return {k: "false" if v else "true" for k, v in re.findall(r'\[\d+\] .*? \(id=([^\n)]+)\) — button( \(disabled\))?', output) if k != "check" and not k.startswith(("queue-", "select:", "farm-"))}
+        # Only buttons that can change something: "check" and "history-totals" just read.
+        return {k: "false" if v else "true" for k, v in re.findall(r'\[\d+\] .*? \(id=([^\n)]+)\) — button( \(disabled\))?', output) if k not in ("check", "history-totals") and not k.startswith(("queue-", "select:", "farm-"))}
 
     def reviewed_actions(self):
         return [json.loads(r[4])["action"] for r in self.requests if r[2] == "/api/v1/confirmations"]
@@ -1034,6 +1036,131 @@ class PrintSmoke(unittest.TestCase):
         self.assertIn("Printer page 2 of 2", shown)
         self.assertEqual(len(self.panel_select_ids(shown)), 5)
         self.assertEqual(self.machine_requests(self.requests), [])
+
+    def test_stop_is_offered_for_a_printer_that_cannot_answer_and_asks_only_on_the_press(self):
+        for state in ("offline", "error", "busy"):
+            with self.subTest(state=state):
+                self.state = state
+                self.requests.clear()
+                run = self.run_host("panel", "print", input="quit\n")
+                self.assertRegex(run.stdout, r"Stop Workbench \(id=stop\) — button(?! \(disabled)")
+                self.assertIn("use the printer's own controls", run.stdout)
+                self.assertNotIn("stop", self.reviewed_actions())
+                self.run_host("panel", "print", input='{"id":"stop"}\nquit\n')
+                self.assertIn("stop", self.reviewed_actions())
+                self.assertFalse(any(r[2].endswith("/stop") for r in self.requests))
+
+    def test_dispatch_of_an_earlier_queued_job_goes_to_its_own_review(self):
+        self.needs_clearing = False
+        self.queue_command("slice")
+        self.queue_command("queue-add")
+        self.queue_command("queue-add")
+        self.run_host("panel", "print", confirm=True, input='{"id":"dispatch:entry/1"}\nquit\n')
+        dispatched = [r[2] for r in self.requests if r[2].endswith("/dispatch")]
+        self.assertEqual(dispatched, ["/api/v1/queue/entry%2F1/dispatch"])
+
+    def test_a_server_error_on_a_command_says_it_may_have_reached_the_printer(self):
+        self.state = "printing"
+        self.needs_clearing = False
+        self.backend_failure = True
+        run = self.run_host("panel", "print", confirm=True, input='{"id":"pause"}\nquit\n')
+        self.assertIn("may or may not have reached it", run.stdout)
+        self.assertIn("Backend unavailable.", run.stdout)
+        self.assertEqual(sum(r[2].endswith("/pause") for r in self.requests), 1)
+
+    def test_failed_totals_and_an_unclear_queue_change_say_what_happened(self):
+        run = self.run_host("panel", "print", input='{"id":"history-totals"}\nquit\n')
+        self.assertIn("Totals are not available.", run.stdout)
+        self.run_host("run", "print", "slice", '{"printer":"bench"}')
+        self.saved_files_error = "Storage failed."
+        run = self.run_host("panel", "print", input='{"id":"queue-any"}\nquit\n')
+        self.assertIn("check the queue before you try again", run.stdout)
+
+    def hung_panel(self, hung):
+        """Opens the panel on a service that never answers one read. Returns the output,
+        the seconds it took and the requests seen."""
+        seen = []
+        release = threading.Event()
+
+        class Hung(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def serve(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                path = urlsplit(self.path).path
+                seen.append((self.command, path))
+                if (self.command, path) == hung:
+                    release.wait(120)
+                    return
+                if path == "/api/v1/printers":
+                    value = [{"id": "bench", "name": "Workbench", "state": "printing"}]
+                elif path == "/api/v1/queue":
+                    value = [{"id": "entry/1", "job": "one", "target": "any", "attempted": False}]
+                elif path == "/api/v1/queue/proposals":
+                    value = [{"id": "entry/1", "printer": "bench"}]
+                elif path == "/api/v1/jobs/one":
+                    value = {"name": "Part"}
+                elif path.endswith("/confirmations"):
+                    value = {"id": "1", "action": body.get("action", "start"), "printer": "bench",
+                             "summary": "Review", "observed": {}, "expires_at": int(time.time()) + 60,
+                             **({"job": "one"} if path != "/api/v1/confirmations" else {})}
+                else:
+                    value = []
+                # No review is saved by the first drawing: the second must ask again.
+                status = 503 if hung is None and path.endswith("/confirmations") else 200
+                data = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = serve
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hung)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as data:
+                env = dict(self.env, DUTCHMAN_PLUGINS_DATA=data)
+                args = [BIN, "--yes", "--local",
+                        f"dutchman-print=http://127.0.0.1:{server.server_port}", "panel", "print"]
+                # The first drawing saves the printer list, so that there is a printer to stop
+                # when the status read itself hangs.
+                wanted, hung = hung, None
+                subprocess.run(args, env=env, cwd=ROOT, input="quit\n", text=True,
+                               capture_output=True, timeout=180, check=True)
+                hung = wanted
+                seen.clear()
+                started = time.monotonic()
+                run = subprocess.run(args, env=env, cwd=ROOT, input="quit\n", text=True,
+                                     capture_output=True, timeout=180)
+                return run, time.monotonic() - started, list(seen)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_a_hung_read_still_offers_stop_before_the_panel_deadline(self):
+        reads = [("GET", "/api/v1/printers"), ("GET", "/api/v1/queue"),
+                 ("GET", "/api/v1/queue/proposals"), ("GET", "/api/v1/jobs/one"),
+                 ("POST", "/api/v1/confirmations"),
+                 ("POST", "/api/v1/queue/entry%2F1/confirmations"),
+                 ("GET", "/api/v1/history")]
+        # Each waits out the host's 20-second request limit, so they run side by side.
+        with ThreadPoolExecutor(len(reads)) as pool:
+            results = list(pool.map(self.hung_panel, reads))
+        for hung, (run, seconds, seen) in zip(reads, results):
+            with self.subTest(hung=hung):
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn("panel deadline", run.stderr)
+                self.assertRegex(run.stdout, r"Stop Workbench \(id=stop\) — button(?! \(disabled)")
+                # One 20-second wait, not two.
+                self.assertLess(seconds, 35)
+                self.assertEqual(seen.count(hung), 1)
+                self.assertEqual(seen[-1], hung)
 
     def test_public_address_refused(self):
         self.args = [BIN, "--yes", "--local", "dutchman-print=http://8.8.8.8"]
