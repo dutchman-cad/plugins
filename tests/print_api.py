@@ -60,6 +60,12 @@ class PrintSmoke(unittest.TestCase):
         self.extra_printers = []
         self.queue = []
         self.history = []
+        # A slow service: requests matching `hang` are held until `release` is set.
+        self.hang = None
+        self.hung = threading.Event()
+        self.release = threading.Event()
+        self.refuse_pause = False
+        self.arrived = {}
         self.waiting = None  # None: an older service without the list of waiting jobs
         self.lose_queue_reply = False
         case = self
@@ -77,6 +83,13 @@ class PrintSmoke(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def stall(self, method, body=b""):
+                """Records arrival, then holds the request if the test asked for that."""
+                case.arrived.setdefault((method, self.path), threading.Event()).set()
+                if case.hang and case.hang(method, self.path, body):
+                    case.hung.set()
+                    case.release.wait(60)
+
             def job(self, state):
                 return {"id": "job/one", "printer": "bench", "name": "Selection",
                         "state": state, "estimate": {"seconds": 120, "filament_g": 4.5},
@@ -84,6 +97,7 @@ class PrintSmoke(unittest.TestCase):
 
             def do_GET(self):
                 case.requests.append((time.monotonic(), "GET", self.path, {k.lower(): v for k, v in self.headers.items()}, b""))
+                self.stall("GET")
                 if case.saved_files_error and self.path != "/api/v1/printers":
                     return self.reply(500, {"error": case.saved_files_error})
                 if case.error:
@@ -141,6 +155,9 @@ class PrintSmoke(unittest.TestCase):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 case.requests.append((time.monotonic(), "POST", self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                self.stall("POST", body)
+                if case.refuse_pause and self.path == "/api/v1/confirmations" and b'"pause"' in body:
+                    return self.reply(503, {"error": "Busy."})
                 if case.saved_files_error:
                     # Only Stop and its confirmation remain available when saved
                     # files are unreadable. Consume the body before refusing.
@@ -657,6 +674,154 @@ class PrintSmoke(unittest.TestCase):
         issued = [c["action"] for c in self.challenges.values()]
         self.assertEqual(issued, [a for a in issued if a == "stop"])
         self.assertFalse(any(r[2].endswith(("/pause", "/resume", "/start")) for r in self.requests))
+
+    def open_panel(self):
+        """Starts the panel and waits until it has been drawn once."""
+        errors = open(Path(self.temp.name) / "panel-errors", "w+")
+        self.addCleanup(errors.close)
+        process = subprocess.Popen(self.args + ["--confirm-physical", "panel", "print"], cwd=ROOT,
+                                   env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=errors, text=True)
+        drawn = threading.Event()
+        output = []
+
+        def read():
+            for line in process.stdout:
+                output.append(line)
+                if line.startswith("Controls:"):
+                    drawn.set()
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+
+        def stop():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            reader.join()
+            process.stdin.close()
+            process.stdout.close()
+
+        self.addCleanup(stop)
+        # Runs first at cleanup: lets held requests go so the server can close.
+        self.addCleanup(self.release.set)
+        self.assertTrue(drawn.wait(120), "The panel was not drawn")
+
+        def send(line):
+            process.stdin.write(line + "\n")
+            process.stdin.flush()
+
+        def finish():
+            send("quit")
+            self.assertEqual(process.wait(timeout=90), 0)
+            reader.join()
+            errors.seek(0)
+            return "".join(output), errors.read()
+
+        return send, finish
+
+    def event(self, method, path):
+        return self.arrived.setdefault((method, path), threading.Event())
+
+    def sent(self, suffix):
+        return [r for r in self.requests if r[1] == "POST" and r[2].endswith(suffix)]
+
+    def stop_while_hung(self, hang, typed_first=()):
+        self.state = "printing"
+        self.needs_clearing = False
+        send, finish = self.open_panel()
+        stopped = self.event("POST", "/api/v1/printers/bench/stop")
+        # The panel's own timed refresh runs into this.
+        self.hang = hang
+        self.assertTrue(self.hung.wait(60), "No refresh reached the slow request")
+        started = time.monotonic()
+        for line in typed_first:
+            send(line)
+        send("stop")
+        # The held request lasts 60 s and the client gives up after 20 s.
+        self.assertTrue(stopped.wait(15), "Stop waited for the slow request")
+        self.assertLess(time.monotonic() - started, 15)
+        self.hang = None
+        self.release.set()
+        finish()
+        self.assertEqual(len(self.sent("/stop")), 1)
+        self.assertEqual(self.state, "idle")
+
+    def test_stop_does_not_wait_for_a_hung_refresh(self):
+        self.stop_while_hung(lambda method, path, body: path == "/api/v1/printers")
+
+    def test_a_blank_line_does_not_make_stop_wait(self):
+        self.stop_while_hung(lambda method, path, body: path == "/api/v1/printers", [""])
+
+    def test_stop_does_not_wait_for_a_hung_queue_read(self):
+        self.stop_while_hung(lambda method, path, body: path.startswith("/api/v1/queue"))
+
+    def test_stop_does_not_wait_for_a_hung_review_preview(self):
+        # A refused review is asked for again at every drawing.
+        self.refuse_pause = True
+        self.stop_while_hung(lambda method, path, body: b'"pause"' in body)
+
+    def test_stop_after_a_dropped_drawing_does_not_move_to_another_printer(self):
+        self.state = "printing"
+        self.needs_clearing = False
+        self.extra_printers = [{"id": "shelf", "name": "Shelf", "state": "printing"}]
+        send, finish = self.open_panel()
+        shown = self.event("GET", "/api/v1/history?printer=shelf&limit=5")
+        send('{"id":"select:shelf"}')
+        self.assertTrue(shown.wait(30), "Shelf was not selected")
+        time.sleep(1)
+        # Shelf leaves the list, and the drawing that would say so never finishes: it has
+        # already asked for a Stop review of the other printer when its last read hangs.
+        self.hang = lambda method, path, body: path.startswith("/api/v1/history?printer=bench")
+        self.extra_printers = []
+        self.assertTrue(self.hung.wait(60), "No refresh reached the slow request")
+        stopped = self.event("POST", "/api/v1/printers/bench/stop")
+        send("stop")
+        self.assertFalse(stopped.wait(8), "Stop went to a printer the panel did not show")
+        self.hang = None
+        self.release.set()
+        output, errors = finish()
+        self.assertEqual(self.sent("/api/v1/printers/bench/stop"), [])
+        self.assertIn("selected printer changed", output + errors)
+
+    def pending_start(self):
+        """Opens the panel and leaves a Start without an answer."""
+        self.needs_clearing = False
+        send, finish = self.open_panel()
+        start = "/api/v1/jobs/job%2Fone/start"
+        starting = self.event("POST", start)
+        self.hang = lambda method, path, body: path == start
+        send('{"id":"slice"}')
+        send('{"id":"print"}')
+        self.assertTrue(starting.wait(60), "Start was not sent")
+        return send, finish
+
+    def test_stop_goes_out_while_a_start_is_pending(self):
+        stopped = self.event("POST", "/api/v1/printers/bench/stop")
+        send, finish = self.pending_start()
+        # The printer already runs the job, only the answer to Start is late.
+        self.state = "printing"
+        send("stop")
+        self.assertTrue(stopped.wait(15), "Stop waited for the answer to Start")
+        self.assertFalse(self.release.is_set())
+        self.release.set()
+        output, errors = finish()
+        self.assertEqual(len(self.sent("/start")), 1)
+        self.assertEqual(len(self.sent("/stop")), 1)
+        self.assertIn("The answer to print came after stop was pressed.", output)
+
+    def test_a_stop_before_the_print_runs_is_pressed_again_after_the_start(self):
+        stopped = self.event("POST", "/api/v1/printers/bench/stop")
+        send, finish = self.pending_start()
+        send("stop")
+        self.assertFalse(stopped.wait(4), "There was nothing to stop yet")
+        self.release.set()
+        self.assertTrue(stopped.wait(30), "Stop was not sent after Start")
+        output, errors = finish()
+        self.assertEqual(len(self.sent("/start")), 1)
+        self.assertEqual(len(self.sent("/stop")), 1)
+        self.assertNotIn("did not answer", output + errors)
+        self.assertEqual(self.state, "idle")
 
     def test_stop_ends_an_external_live_job_with_its_own_challenge(self):
         self.state = "printing"

@@ -259,6 +259,16 @@ wait for the same reason show it once, under the first of them. A waiting job sa
 every 30 seconds otherwise.
 A printer in `attention` (waiting for a person) or `busy` (a non-print operation is
 running) shows the companion's reason under its row. Attention also marks the widget.
+A Stop or Cancel press does not wait for a slow print service to finish a refresh or a
+drawing of the panel. After two seconds the terminal host drops that work and takes the press
+next; presses typed before it are not run, and the panel says which. Typing `stop` or `cancel`
+at a confirmation question, or just before one appears, answers "no" to it and presses that button next. A request that changes
+something, such as an upload, a queue change or a Start, is never cut off and never sent twice: it
+goes on while Stop or Cancel gets its own question and is sent at once. Other presses are refused
+until the answer has come; a script's lines keep their order. If Stop came before there was
+anything to stop, the panel presses it once more after the answer, and it asks again. `quit` waits
+for the answer, at most 30 seconds; a second `quit` does not. A press that asks for a machine
+action goes to its confirmation before the panel is drawn again.
 Stop ends whatever job is live, including one started outside Print, and is the only
 action offered in attention. The button names the printer it acts on. It is grey only when a
 current status says the printer is idle: it can be pressed for a printer that is printing,

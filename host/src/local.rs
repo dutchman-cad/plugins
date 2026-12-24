@@ -347,6 +347,12 @@ impl Refresh {
             self.due = self.interval.filter(|_| visible).map(|d| now + d);
         }
     }
+    /// Keeps polling when the call that would have scheduled the next refresh was dropped.
+    pub fn retry(&mut self, now: Instant) {
+        if self.due.is_none() {
+            self.due = self.interval.filter(|_| self.visible).map(|d| now + d);
+        }
+    }
     pub fn due(&self) -> Option<Instant> {
         self.due
     }
