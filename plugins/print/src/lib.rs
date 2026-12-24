@@ -1582,6 +1582,14 @@ impl panel::Guest for Print {
                     .contains(&action.id.as_str())
                 {
                     if unseen {
+                        // The older drawing is still what the person sees. Going back to its
+                        // printer lets the next press act on it, also if drawing keeps failing.
+                        let listed = load("printers")
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|p| p["id"] == drawn));
+                        if listed {
+                            save("printer", &drawn)?;
+                        }
                         return Err(invalid(
                             "The selected printer changed since the panel was drawn. Read the panel, then press again.",
                         ));
@@ -3115,6 +3123,9 @@ mod tests {
     /// A small service: one printing printer, one idle one and two queued jobs.
     fn routed(hung: &str, req: &net::Request) -> Result<net::Response, E> {
         let path = req.url.strip_prefix("local:dutchman-print").unwrap();
+        if hung.strip_prefix("panic:") == Some(path) {
+            panic!("the drawing stopped part way");
+        }
         if path == hung {
             return Err(E::Limit("Local request exceeded 20 seconds".into()));
         }
@@ -3815,6 +3826,32 @@ mod tests {
         assert_eq!(enabled(&items, "dispatch:entry/2"), None);
         press("dispatch:entry/2");
         assert!(executed().is_empty());
+        EXECUTED.with(|v| *v.borrow_mut() = None);
+        HUNG.with(|v| *v.borrow_mut() = None);
+    }
+
+    #[test]
+    fn a_drawing_that_stops_part_way_does_not_move_stop_to_another_printer() {
+        use panel::Guest;
+        fresh_panel();
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        EXECUTED.with(|v| *v.borrow_mut() = Some(vec![]));
+        // On screen: the printing printer.
+        refresh();
+        press("select:shelf");
+        HUNG.with(|v| *v.borrow_mut() = Some("panic:/api/v1/queue".into()));
+        assert!(std::panic::catch_unwind(Print::render).is_err());
+        HUNG.with(|v| *v.borrow_mut() = Some("none".into()));
+        REQUESTS.with(|v| v.borrow_mut().clear());
+        press("stop");
+        assert!(requests().is_empty());
+        EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&[][..])));
+        assert!(load("error").as_str().unwrap().contains("changed"));
+        // No new drawing arrived. The next press stops the printer on screen.
+        press("stop");
+        EXECUTED.with(|v| assert_eq!(v.borrow().as_deref(), Some(&["stop".into()][..])));
+        assert_eq!(load("challenge_stop")["printer"], "bench");
+        assert!(requests().is_empty());
         EXECUTED.with(|v| *v.borrow_mut() = None);
         HUNG.with(|v| *v.borrow_mut() = None);
     }
