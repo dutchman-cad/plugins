@@ -307,3 +307,30 @@ fn odd_jobs_cannot_break_the_panel() {
     assert_eq!(odd.len(), 120);
     assert_eq!(enabled(&items, "stop"), Some(true));
 }
+
+#[test]
+fn a_printer_chosen_on_a_reordered_list_is_the_one_drawn() {
+    use panel::Guest;
+    let add = |index: u32| {
+        Print::handle(panel::Event::Action(panel::Action {
+            id: "queue-add:job-1".into(),
+            inputs: vec![("printer".into(), panel::Value::Selected(index))],
+            camera: None,
+        }))
+        .unwrap();
+    };
+    for index in [0, 1] {
+        panel_with(Some(json!({"jobs": [job(1, false)]})));
+        refresh();
+        // The list is reordered after the drawing, so the index no longer matches it.
+        save("printers", &json!([fleet()[1], fleet()[0]])).unwrap();
+        add(index);
+        if index == 0 {
+            // The drawn printer, which is the one the job waits for.
+            assert_eq!(posted(), [json!({"job": "job-1", "target": "bench"})]);
+        } else {
+            assert!(posted().is_empty());
+            assert!(load("error").as_str().unwrap().contains("changed since"));
+        }
+    }
+}
