@@ -3328,7 +3328,7 @@ mod tests {
         };
         let queued = QUEUED.with(|v| v.borrow().clone());
         let value = match path {
-            "/api/v1/queue?details=true" if queued.is_some() => {
+            "/api/v1/queue" | "/api/v1/queue?details=true" if queued.is_some() => {
                 json!([{"id": queued, "job": "job", "target": "any"}])
             }
             "/api/v1/queue/proposals" if queued.is_some() => {
