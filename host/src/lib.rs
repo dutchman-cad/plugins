@@ -7,5 +7,6 @@ pub mod policy;
 pub mod runtime;
 pub mod storage;
 
+mod session;
 mod terminal;
 mod waiting;

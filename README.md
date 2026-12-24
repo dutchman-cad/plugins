@@ -130,9 +130,9 @@ or a release. Sibling revisions come from `ci.yml`. A manual run on a branch onl
 packages.
 
 Packaging runs `scripts/license-notices.py`, which needs Cargo and the sibling checkouts. It
-writes `THIRD-PARTY-NOTICES.txt` and `licenses/` into the package (the Rust standard library's
-notices are not in it yet and follow separately), and stops on a crate with no
-license expression or text, or a license it does not allow.
+writes `THIRD-PARTY-NOTICES.txt`, `RUST-LIBRARY-NOTICES.html` (the Rust standard library's notices,
+from the toolchain) and `licenses/` into the package, and stops on a crate with no license
+expression or text, or a license it does not allow.
 
 ## Building and testing
 
@@ -166,7 +166,7 @@ reads components from `CARGO_TARGET_DIR` (default `./target`), with Cargo's defa
 job count. Local queued builds continue to use three jobs.
 
 `python3 tests/print_e2e.py` runs additional smoke tests against the real
-Dutchman Print companion pinned by CI at `PRINT_REV=0cb3a9f6e5ae1bde14624aece850cdc457731ae6`.
+Dutchman Print companion pinned by CI at `PRINT_REV=8c88f9e5fc719ca57f99211a9e1ee95ea8926195`.
 It prepares a synthetic mesh with the built-in simulated backend (no slicer needed),
 checks separate Bed is clear and Print challenges, verifies printing, then uses a
 printer-level Stop challenge and checks cancellation and replay refusal. It also checks
@@ -253,8 +253,9 @@ state and whether an estimate is present. It only reads: there is no confirmatio
 or machine action. It needs a companion that has this route.
 Printer rows show state, and progress and time remaining when the companion reports them.
 The slicing estimate reads as time, filament and layers, queue rows name printers rather
-than showing ids, and times in Recent prints are shown to the second in UTC. The toolbar widget uses the
-panel's status item. It refreshes every 5 seconds while a printer has a live job and
+than showing ids, and times in Recent prints are shown to the second in UTC. Queued jobs that
+wait for the same reason show it once, under the first of them. A waiting job says how long it stays:
+"removed in 58 min if not queued". The toolbar widget uses the panel's status item. It refreshes every 5 seconds while a printer has a live job and
 every 30 seconds otherwise.
 A printer in `attention` (waiting for a person) or `busy` (a non-print operation is
 running) shows the companion's reason under its row. Attention also marks the widget.
@@ -262,9 +263,12 @@ A Stop or Cancel press does not wait for a slow print service to finish a refres
 drawing of the panel. After two seconds the terminal host drops that work and takes the press
 next; presses typed before it are not run, and the panel says which. Typing `stop` or `cancel`
 at a confirmation question answers "no" to it and presses that button next. A request that changes
-something, such as an upload, a queue change or a Start, is never cut off: Stop waits for its
-answer, at most 20 seconds. A press that asks for a machine action goes to its confirmation
-before the panel is drawn again.
+something, such as an upload, a queue change or a Start, is never cut off and never sent twice: it
+goes on while Stop or Cancel gets its own question and is sent at once. Other presses are refused
+until the answer has come; a script's lines keep their order. If Stop came before there was
+anything to stop, the panel presses it once more after the answer, and it asks again. `quit` waits
+for the answer, at most 30 seconds; a second `quit` does not. A press that asks for a machine
+action goes to its confirmation before the panel is drawn again.
 Stop ends whatever job is live, including one started outside Print, and is the only
 action offered in attention. The button names the printer it acts on. It is grey only when a
 current status says the printer is idle: it can be pressed for a printer that is printing,
@@ -311,7 +315,18 @@ for it, says so and starts nothing.
 Attempted entries keep their printer reserved until removed: check the tracked job
 and printer first. Removing membership does not cancel a print or delete its job record.
 The queue is paged in groups of 20. If adding, moving or removing a queued job gets no clear
-answer, check the queue before you try again: adding again can queue the job twice. Recent prints shows the selected printer's
+answer, check the queue before you try again: adding again can queue the job twice.
+
+**Waiting jobs** lists prepared jobs for the selected printer that wait for a person, for
+example uploaded from a slicer's own Upload button: name, estimated time and until when the
+service keeps them, newest first and at most five. **Add to queue** adds one copy for that
+printer and starts nothing: starting it still needs Dispatch, with its review and typed
+confirmation. A job that is already queued has no button. If adding gets no clear answer, the
+panel says that it may have happened, repeats that beside the job, and never sends it again by
+itself. If the list gets no answer, the panel does not ask for it again for 5 minutes, so that
+Stop is not held up. A companion without `GET /api/v1/jobs` shows no such section.
+
+Recent prints shows the selected printer's
 newest five history records with job name, outcome, ended time and duration (including
 bed-clear audit records, whose duration is unknown).
 
@@ -371,6 +386,9 @@ The panel fetches these challenges during rendering and shows each summary befor
 the button is pressed. Bed is clear has its own challenge and approval; Print
 gets a separate challenge afterward. Expired challenges refresh on rendering;
 the plugin requests wall-clock permission to check `expires_at`.
+Presses are checked against the last drawing that reached the screen. If you choose another
+printer in the list while the panel cannot be drawn, Stop asks for a review each time and does
+not act: choose the printer that is shown, or use the printer's own controls.
 Physical actions display the plugin, machine, action and frozen parameters and
 require typing `y` in the terminal. Piped or headless calls are refused even with
 `--yes`. Only tests use `--confirm-physical`, with `DUTCHMAN_PLUGINS_TEST=1` and

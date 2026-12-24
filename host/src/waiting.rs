@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Panel input typed while a call is under way. A Stop or Cancel press does not wait for a
-//! slow refresh or drawing: the call is dropped and the press goes next. A call that has
-//! sent a request that changes something or asked for a machine action is never dropped,
-//! and neither is the machine action itself.
+//! slow refresh or drawing: the panel loop takes the press next, and drops the call or lets
+//! it go on in the background.
 use std::{
     collections::VecDeque,
     future::Future,
-    io::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    io::{self, IsTerminal, Write},
     time::Duration,
 };
 
@@ -31,6 +29,8 @@ pub struct Input {
     held: VecDeque<String>,
     urgent: Option<Urgent>,
     ended: bool,
+    grace: Duration,
+    person: bool,
 }
 
 impl Input {
@@ -40,14 +40,49 @@ impl Input {
             held: VecDeque::new(),
             urgent: None,
             ended: false,
+            grace: GRACE,
+            person: io::stdin().is_terminal(),
         })
     }
 
-    pub fn next(&mut self, timeout: Duration) -> io::Result<Option<String>> {
-        match self.held.pop_front() {
-            Some(line) => Ok(Some(line)),
-            None => self.lines.next(timeout),
+    /// Input that a test types.
+    #[cfg(test)]
+    pub fn typed(lines: terminal::Lines, grace: Duration, person: bool) -> Self {
+        Self {
+            lines,
+            held: VecDeque::new(),
+            urgent: None,
+            ended: false,
+            grace,
+            person,
         }
+    }
+
+    /// Not a script: whoever types reads the answers.
+    pub fn typed_by_a_person(&self) -> bool {
+        self.person
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended && self.held.is_empty()
+    }
+
+    pub fn grace(&self) -> Duration {
+        self.grace
+    }
+
+    pub async fn pause(&self) {
+        tokio::time::sleep(POLL).await;
+    }
+
+    pub fn next(&mut self, timeout: Duration) -> io::Result<Option<String>> {
+        let line = match self.held.pop_front() {
+            Some(line) => Some(line),
+            None => self.lines.next(timeout)?,
+        };
+        // Nothing follows the end of input. A blank line is only a line.
+        self.ended |= line.as_ref().is_some_and(String::is_empty);
+        Ok(line)
     }
 
     /// The waiting Stop or Cancel press, and the presses typed before it. Those are not
@@ -69,49 +104,49 @@ impl Input {
         ))
     }
 
-    /// Runs `call`. Returns None if it was dropped for a Stop or Cancel press, which
-    /// happens only while `holds` is false. `stops` names those actions.
+    /// Runs `call`. Returns None if a Stop or Cancel press waits for it. The caller then drops
+    /// the call or lets it go on. `stops` names those actions.
     pub async fn unless_urgent<T>(
         &mut self,
         drawn: &[Item],
         stops: &[String],
-        holds: &AtomicBool,
-        call: impl Future<Output = T>,
+        call: &mut (impl Future<Output = T> + Unpin),
     ) -> Option<T> {
         if stops.is_empty() {
             return Some(call.await);
         }
-        tokio::pin!(call);
         tokio::select! {
             biased;
-            result = &mut call => Some(result),
-            () = self.watch(drawn, stops, holds) => None,
+            result = call => Some(result),
+            () = self.watch(drawn, stops) => None,
         }
     }
 
-    /// Returns once a Stop or Cancel press waits and the call may be dropped.
-    async fn watch(&mut self, drawn: &[Item], stops: &[String], holds: &AtomicBool) {
-        tokio::time::sleep(GRACE).await;
-        loop {
-            while self.urgent.is_none() && !self.ended && self.held.len() < HELD {
-                match self.lines.next(Duration::ZERO) {
-                    Ok(Some(line)) => {
-                        // Nothing follows the end of input. A blank line is only a line.
-                        self.ended = line.is_empty();
-                        match urgent_id(drawn, &line, stops) {
-                            Some(id) => self.urgent = Some(Urgent { line, id }),
-                            None => self.held.push_back(line),
-                        }
-                    }
-                    // One unreadable line must not leave a later Stop unread.
-                    Ok(None) | Err(_) => break,
-                }
-            }
-            if self.urgent.is_some() && !holds.load(Ordering::SeqCst) {
-                return;
-            }
-            tokio::time::sleep(POLL).await;
+    /// Returns once a Stop or Cancel press waits.
+    async fn watch(&mut self, drawn: &[Item], stops: &[String]) {
+        tokio::time::sleep(self.grace).await;
+        while !self.look(drawn, stops) {
+            self.pause().await;
         }
+    }
+
+    /// Reads what has been typed, up to a Stop or Cancel press. Says whether one waits.
+    pub fn look(&mut self, drawn: &[Item], stops: &[String]) -> bool {
+        while self.urgent.is_none() && !self.ended && self.held.len() < HELD {
+            match self.lines.next(Duration::ZERO) {
+                Ok(Some(line)) => {
+                    // Nothing follows the end of input. A blank line is only a line.
+                    self.ended = line.is_empty();
+                    match urgent_id(drawn, &line, stops) {
+                        Some(id) => self.urgent = Some(Urgent { line, id }),
+                        None => self.held.push_back(line),
+                    }
+                }
+                // One unreadable line must not leave a later Stop unread.
+                Ok(None) | Err(_) => break,
+            }
+        }
+        self.urgent.is_some()
     }
 
     /// Asks for a physical confirmation. If a line was already asked for, the answer
@@ -160,7 +195,7 @@ impl Input {
 }
 
 /// The id of the Stop or Cancel press a line makes, if it makes one.
-fn urgent_id(drawn: &[Item], line: &str, stops: &[String]) -> Option<String> {
+pub fn urgent_id(drawn: &[Item], line: &str, stops: &[String]) -> Option<String> {
     let line = line.trim();
     let id = if line.starts_with('{') {
         policy::json(line).ok()?.get("id")?.as_str()?.to_string()

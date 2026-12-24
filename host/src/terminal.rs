@@ -32,6 +32,27 @@ impl Lines {
             pending: false,
         })
     }
+    /// Lines that a test types, each after a pause.
+    #[cfg(test)]
+    pub fn typed(lines: Vec<(Duration, String)>) -> Self {
+        let (request, requests) = mpsc::channel();
+        let (response, responses) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (pause, line) in lines {
+                std::thread::sleep(pause);
+                if requests.recv().is_err() || response.send(Ok(line)).is_err() {
+                    return;
+                }
+            }
+            // Nothing more is typed, and the input stays open.
+            while requests.recv().is_ok() {}
+        });
+        Self {
+            request,
+            response: responses,
+            pending: false,
+        }
+    }
     pub fn next(&mut self, timeout: Duration) -> io::Result<Option<String>> {
         if !self.pending {
             self.request
