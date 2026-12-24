@@ -166,7 +166,7 @@ reads components from `CARGO_TARGET_DIR` (default `./target`), with Cargo's defa
 job count. Local queued builds continue to use three jobs.
 
 `python3 tests/print_e2e.py` runs additional smoke tests against the real
-Dutchman Print companion pinned by CI at `PRINT_REV=0cb3a9f6e5ae1bde14624aece850cdc457731ae6`.
+Dutchman Print companion pinned by CI at `PRINT_REV=8c88f9e5fc719ca57f99211a9e1ee95ea8926195`.
 It prepares a synthetic mesh with the built-in simulated backend (no slicer needed),
 checks separate Bed is clear and Print challenges, verifies printing, then uses a
 printer-level Stop challenge and checks cancellation and replay refusal. It also checks
